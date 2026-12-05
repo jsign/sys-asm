@@ -1,23 +1,14 @@
 #!/bin/bash
-# Copies the test vectors of the EIP-8483 proof of possession from a checkout of
-# leanxmss-evm-verifier.
+# Copies the test vectors of leanXMSS and of the EIP-8483 proof of possession
+# from a checkout of leanxmss-evm-verifier.
 #
 #     ./scripts/pq_vectors.sh <path to leanxmss-evm-verifier>
 #
-# It writes to test/vectors/pq_proof_of_possession/ the proofs of possession
-# the contract tests use (leanxmss_pop.json), the `verify` cases for a verifier
-# at the reserved leaves and the commit of the checkout (COMMIT). The cases are
-# in the format of EthLib's, in directories with the names they have there:
-#
-#     leaf0, leaf_last, leaf_mixed   the same 66 cases at leaf 0, at the last
-#                                    reserved leaf and at one with mixed bits
-#     reserved                       signatures by leanVM at the reserved
-#                                    leaves and past them
-#     index_check                    cases that only the check of the leaf
-#                                    index rejects
-#
-# It also replaces test/vectors/ethlib/ with EthLib's `verify` cases and the
-# EthLib commit they come from, as that repository has them.
+# test/vectors/leanxmss/ becomes a copy of the vectors/ directory of that
+# repository: every file of its SHA256SUMS at the path it has there, and the
+# list itself. The README.md of the copy says what the files are. The script
+# checks the sums on the copy, and writes the commit of the checkout to
+# test/vectors/COMMIT.
 set -euo pipefail
 
 if [ $# -ne 1 ]; then
@@ -25,29 +16,23 @@ if [ $# -ne 1 ]; then
   exit 1
 fi
 
-vectors=contracts/test/vectors
+vectors=vectors
 src=$(cd "$1" && pwd)/$vectors
 root=$(cd "$(dirname "$0")/.." && pwd)
-pop="$root/test/vectors/pq_proof_of_possession"
-ethlib="$root/test/vectors/ethlib"
+dest="$root/test/vectors/leanxmss"
 
-mkdir -p "$pop"
-cp "$src/leanxmss_pop.json" "$pop/leanxmss_pop.json"
+# The copy is replaced, so a file that was removed there doesn't stay here. A
+# file that the list doesn't have isn't copied, and a line of the list with no
+# file stops the script.
+rm -rf "$dest"
+mkdir -p "$dest"
+while read -r _ path; do
+  mkdir -p "$dest/$(dirname "$path")"
+  cp "$src/$path" "$dest/$path"
+done < "$src/SHA256SUMS"
+cp "$src/SHA256SUMS" "$dest/SHA256SUMS"
 
-# The directories of cases are replaced, so a case that was removed there
-# doesn't stay here. The format.md of each directory describes its cases. It
-# stays in that repository.
-for cases in leaf0 leaf_last leaf_mixed reserved index_check; do
-  rm -rf "$pop/$cases"
-  mkdir -p "$pop/$cases"
-  cp -R "$src/$cases/verify" "$pop/$cases/verify"
-  rm -f "$pop/$cases/verify/format.md"
-done
-rm -rf "$ethlib"
-mkdir -p "$ethlib/xmss"
-cp -R "$src/ethlib/xmss/verify" "$ethlib/xmss/verify"
-cp "$src/ethlib/COMMIT" "$ethlib/COMMIT"
-rm -f "$ethlib/xmss/verify/format.md"
+(cd "$dest" && shasum -a 256 -c SHA256SUMS > /dev/null)
 
 # Only the vectors are copied, so the commit is theirs unless one of them has
 # a change that isn't committed.
@@ -55,5 +40,5 @@ commit=$(git -C "$1" rev-parse HEAD)
 if [ -n "$(git -C "$1" status --porcelain -- "$vectors")" ]; then
   commit="$commit-dirty"
 fi
-echo "$commit" > "$pop/COMMIT"
-echo "copied the proof of possession vectors at $commit"
+echo "$commit" > "$root/test/vectors/COMMIT"
+echo "copied $(wc -l < "$dest/SHA256SUMS" | tr -d ' ') files of vectors at $commit"
