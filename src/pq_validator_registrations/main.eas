@@ -182,7 +182,7 @@ handle_input:
     jumpi @revert          ; []
 
     %ProofMessage          ; [message]
-    %LeanXmssVerify(XMSS_PUBKEY_OFFSET, INPUT_SIZE) ; []
+    %LeanXmssVerify(XMSS_PUBKEY_OFFSET, INPUT_SIZE, @revert) ; []
 
     ;; The request pays the fee and its proof is valid, so increment the
     ;; request count.

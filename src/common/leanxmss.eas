@@ -1,7 +1,7 @@
 ;;; leanXMSS signature verification, for the proof of possession of EIP-8483.
 ;;;
-;;; %LeanXmssVerify(key, sig) takes a 32-byte message on the stack. It reverts
-;;; with no data unless the 1556 bytes at calldata offset sig are a signature
+;;; %LeanXmssVerify(key, sig, fail) takes a 32-byte message on the stack. It
+;;; jumps to fail unless the 1556 bytes at calldata offset sig are a signature
 ;;; of the message under the public key at calldata offset key. It verifies at
 ;;; any leaf of the key, so a caller that only takes some leaves checks the
 ;;; leaf index itself. The caller also checks the size of the calldata.
@@ -58,17 +58,18 @@
 ;;;    lands where the sibling goes, or past the hash input, and the sibling is
 ;;;    copied as 16 bytes.
 ;;;
-;;; X is written up to 0x60, by the digest, Y up to 0xd0, Z up to 0x150 and the
-;;; leaf up to 0x5b0, which is LeanXmssMemoryEnd.
+;;; The buffers follow one another. X is written up to 0x60, by the digest, Y
+;;; up to 0xb0, Z up to 0x100 and the leaf up to 0x530, which is
+;;; LeanXmssMemoryEnd.
 
 #define mem_x = 0x00         ; a step that leaves position 2, the digest and the path nodes
-#define mem_y = 0x80         ; a step that leaves position 1
-#define mem_z = 0x100        ; a step that leaves position 0
-#define mem_leaf = 0x180     ; the leaf: its P | A
-#define mem_ends = 0x1a0     ; and its 64 chain ends, up to 0x5a0
+#define mem_y = 0x60         ; a step that leaves position 1
+#define mem_z = 0xb0         ; a step that leaves position 0
+#define mem_leaf = 0x100     ; the leaf: its P | A
+#define mem_ends = 0x120     ; and its 64 chain ends, up to 0x520
 
 ;;; %LeanXmssVerify writes memory from 0 to here, and reads nothing past it.
-#define LeanXmssMemoryEnd = 0x5b0
+#define LeanXmssMemoryEnd = 0x530
 
 #define leaf_size = 1056     ; the size of the input of the leaf
 #define values_size = 16 * 64 ; the 64 chain values, 16 bytes each
@@ -149,6 +150,11 @@
 ;;; at most 6 in its 4 bits, and the two pairs of a byte to at most 12. The
 ;;; product by 0x0101..01 puts the sum of the 16 bytes, which is at most 192,
 ;;; in byte 16 of the word. That is the high byte of its low half.
+;;;
+;;; The sum of a pair doesn't fit in the two bits of a digit, so the digits are
+;;; masked before they are added. The sum of a byte fits in the four bits of a
+;;; pair, so the pairs are added as they are, each one to the next, and the
+;;; mask then keeps the low half of each byte.
 #define %LeanXmssCodeword(fail) { ; [hash]
     dup1                     ; [hash, hash]
     push 128                 ; [128, hash, hash]
@@ -162,15 +168,12 @@
     swap2                    ; [digits, m, odd, hash]
     and                      ; [even, odd, hash]
     add                      ; [pairs, hash]
-    push 0x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f ; [m, pairs, hash]
-    dup2                     ; [pairs, m, pairs, hash]
-    push 4                   ; [4, pairs, m, pairs, hash]
-    shr                      ; [pairs>>4, m, pairs, hash]
-    dup2                     ; [m, pairs>>4, m, pairs, hash]
-    and                      ; [high, m, pairs, hash]
-    swap2                    ; [pairs, m, high, hash]
-    and                      ; [low, high, hash]
-    add                      ; [bytes, hash]
+    dup1                     ; [pairs, pairs, hash]
+    push 4                   ; [4, pairs, pairs, hash]
+    shr                      ; [pairs>>4, pairs, hash]
+    add                      ; [sums, hash]
+    push 0x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f ; [m, sums, hash]
+    and                      ; [bytes, hash]
     push 0x01010101010101010101010101010101 ; [ones, bytes, hash]
     mul                      ; [product, hash]
     push 16                  ; [16, product, hash]
@@ -185,36 +188,37 @@
 ;;; VERIFICATION ---------------------------------------------------------------
 ;;; ----------------------------------------------------------------------------
 
-;;; LeanXmssVerify reverts with no data unless the signature verifies. key and
-;;; sig are the calldata offsets of the public key and of the signature. It
-;;; writes memory from 0 to LeanXmssMemoryEnd, and reads nothing past it. It
-;;; doesn't need that memory to be zero.
+;;; LeanXmssVerify jumps to fail unless the signature verifies, and it leaves
+;;; words of its own on the stack when it does. key and sig are the calldata
+;;; offsets of the public key and of the signature. It writes memory from 0 to
+;;; LeanXmssMemoryEnd, and reads nothing past it. It doesn't need that memory
+;;; to be zero.
 ;;;
 ;;; p is the parameter, in the high half of a word, and pa is P | A with the
 ;;; leaf index: every address but a path node's has it.
-#define %LeanXmssVerify(key, sig) { ; [message]
+#define %LeanXmssVerify(key, sig, fail) { ; [message]
+    ;; The message goes to its place in the input of the digest.
+    push mem_x + 0x20        ; [0x20, message]
+    mstore                   ; []
+
     ;; The parameter is the second half of the public key.
-    push $key                ; [key, message]
-    calldataload             ; [pubkey, message]
-    push 128                 ; [128, pubkey, message]
-    shl                      ; [p, message]
+    push $key                ; [key]
+    calldataload             ; [pubkey]
+    push 128                 ; [128, pubkey]
+    shl                      ; [p]
 
     ;; The leaf index is the first four bytes of the signature. The address
     ;; starts with those four bytes as they are.
-    dup1                     ; [p, p, message]
-    push $sig                ; [sig, p, p, message]
-    calldataload             ; [sig[0:32], p, p, message]
-    push 224                 ; [224, sig[0:32], p, p, message]
-    shr                      ; [index, p, p, message]
-    push 96                  ; [96, index, p, p, message]
-    shl                      ; [a, p, p, message]
-    or                       ; [pa, p, message]
-    swap2                    ; [message, p, pa]
+    dup1                     ; [p, p]
+    push $sig                ; [sig, p, p]
+    calldataload             ; [sig[0:32], p, p]
+    push 224                 ; [224, sig[0:32], p, p]
+    shr                      ; [index, p, p]
+    push 96                  ; [96, index, p, p]
+    shl                      ; [a, p, p]
+    or                       ; [pa, p]
 
     ;; The digest is the hash of P | A, the message and the randomizer.
-    push mem_x + 0x20        ; [0x20, message, p, pa]
-    mstore                   ; [p, pa]
-    swap1                    ; [pa, p]
     dup1                     ; [pa, pa, p]
     push digest_type         ; [type, pa, pa, p]
     or                       ; [pa|type, pa, p]
@@ -228,7 +232,7 @@
     push mem_x               ; [0, 0x50, pa, p]
     keccak256                ; [digest, pa, p]
 
-    %LeanXmssCodeword(@fail) ; [digest, pa, p]
+    %LeanXmssCodeword($fail) ; [digest, pa, p]
 
     ;; Write P | A for the three chain steps and for the leaf.
     dup2                     ; [pa, digest, pa, p]
@@ -379,15 +383,8 @@ level:                       ; [k, word, node, tree]
     xor                      ; [pubkey ^ node, tree]
     push 128                 ; [128, pubkey ^ node, tree]
     shr                      ; [root ^ node[0:16], tree]
-    iszero                   ; [root == node[0:16], tree]
-    jumpi @done              ; [tree]
-
-fail:                        ; [...]
-    push 0                   ; [size]
-    push 0                   ; [ost, size]
-    revert                   ; []
-
-done:                        ; [tree]
+    push $fail               ; [fail, root ^ node[0:16], tree]
+    jumpi                    ; [tree]
     pop                      ; []
 }
 

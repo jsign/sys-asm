@@ -16,7 +16,7 @@
 
     push MESSAGE_OFFSET    ; [ost]
     calldataload           ; [message]
-    %LeanXmssVerify(KEY_OFFSET, SIGNATURE_OFFSET) ; []
+    %LeanXmssVerify(KEY_OFFSET, SIGNATURE_OFFSET, @revert) ; []
 
     ;; write the result to memory and return it
     push 1                 ; [1]
@@ -26,7 +26,7 @@
     push 0                 ; [0, 32]
     return                 ; []
 
-revert:                    ; []
+revert:                    ; [...]
     push 0                 ; [size]
     push 0                 ; [offset, size]
     revert                 ; []
