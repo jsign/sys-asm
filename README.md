@@ -59,36 +59,67 @@ tests.
 
 The EIP-8483 contracts, `pq_validator_registrations` and
 `pq_builder_registrations`, take a leanXMSS signature with every request, as a
-proof of possession of the key it registers. The signature has to be at leaf 0
-of the key, which each contract checks. They verify it with the code in
-`src/common/leanxmss.eas`, which both include. That code verifies a signature
-at any reserved leaf, one of the first 2^15 of a key. The consensus specs
-reserve them for the messages that have no leaf of their own.
+proof of possession of the key it registers. They verify it with the code in
+`src/common/leanxmss.eas`, which both include. That code follows leanVM's
+leanXMSS at its release `bindings-v0.21.0`: one XMSS tree of height 32, a
+public key of 32 bytes and a signature of 1556. It verifies a signature at any
+leaf of a key. A proof of possession has to be at leaf 0, which each contract
+checks before it runs the verifier.
 
-`src/common/leanxmss_test.eas` wraps the verifier for the tests, as
-`fake_expo_test.eas` does for the fake exponential. It takes
-`key ++ message ++ signature` as calldata, returns the word 1 when the signature
-verifies, and reverts otherwise. To run an input through it with another EVM,
-such as geth's `evm`, put the calldata in hex in `input.hex` and run:
+The verifier is 714 bytes of the runtime code of each contract, which is 1,338
+bytes for validators and 1,316 for builders. A verification is 93 hashes and
+takes about 16.9k gas.
+
+The tests run the verifier through four wrappers in `src/common/`, as
+`fake_expo_test.eas` does for the fake exponential:
+
+- `leanxmss_test.eas` takes `key ++ message ++ signature` as calldata, returns
+  the word 1 when the signature verifies, and reverts otherwise.
+- `leanxmss_builder_test.eas` and `leanxmss_validator_test.eas` do the same
+  with the key and the signature at the calldata offsets of a request of each
+  contract, and in memory that isn't zero. A contract only runs the verifier
+  at leaf 0, so these two run it at the other leaves with the same offsets.
+- `leanxmss_codeword_test.eas` takes a hash, and returns the word 1 when its
+  first 16 bytes pass the verifier's check of the digest.
+
+To run an input through the first one with another EVM, such as geth's `evm`,
+put the calldata in hex in `input.hex` and run:
 
 ```console
 $ evm run --codefile bytecode/leanxmss_test/main.hex --inputfile input.hex
 ```
 
-The tests replay vectors from [leanxmss-evm-verifier][lxev]. They are EthLib's
-`verify` cases, more cases in the same format, and the proofs of possession
-that the contract tests send. The other cases are for a verifier at the
-reserved leaves: one set at leaf 0, at the last reserved leaf and at one in
-between, signatures by leanVM at the reserved leaves and past them, and cases
-that only the check of the leaf index rejects. To update them from a checkout
-of that repository, run:
+The tests replay the vectors of [leanxmss-evm-verifier][lxev], copied to
+`test/vectors/leanxmss/`. They are 754 `verify` cases, of which 232 verify,
+and `leanxmss_pop.json`, with the proofs of possession and the other requests
+that the contract tests send. The `README.md` of the copy says what each file
+is. To update the copy from a checkout of that repository, run:
 
 ```console
 $ ./scripts/pq_vectors.sh ../leanxmss-evm-verifier
 ```
 
-The script records the commit it copied from in
-`test/vectors/pq_proof_of_possession/COMMIT`.
+The script checks the copy against its `SHA256SUMS` and records the commit it
+copied from in `test/vectors/COMMIT`. `make test` checks the sums again.
+
+A proof signs the chain id, and forge doesn't take a chain id that doesn't fit
+in 8 bytes. `scripts/pq_chain_id.sh` runs both contracts on a chain with such
+an id, with geth's `evm`, which it installs in `bin/`. CI doesn't run it.
+
+```console
+$ ./scripts/pq_chain_id.sh
+validator: ok
+builder: ok
+```
+
+The contract tests take the runtime code from the environment when
+`PQ_VALIDATOR_REGISTRATIONS_RUNTIME` or `PQ_BUILDER_REGISTRATIONS_RUNTIME` is
+set, with the code in hex. That is for running them on a changed contract, to
+see that they catch the change:
+
+```console
+$ PQ_BUILDER_REGISTRATIONS_RUNTIME=0x3373... forge test --match-contract PQBuilderRegistrationTest
+```
 
 ## Deployment
 
