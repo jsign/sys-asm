@@ -65,6 +65,7 @@ build: $(GEAS)
 
 checksums: build
 	shasum -a 256 -c checksums.txt
+	cd test/vectors/leanxmss && shasum -a 256 -c -q SHA256SUMS
 
 test: build checksums
 	forge test -vvv
