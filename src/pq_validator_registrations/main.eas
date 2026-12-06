@@ -199,7 +199,7 @@ handle_input:
     dup1                   ; [tail_idx, tail_idx]
     push SLOTS_PER_ITEM    ; [slots, tail_idx, tail_idx]
     mul                    ; [slots*tail_idx, tail_idx]
-    push QUEUE_OFFSET
+    push QUEUE_OFFSET      ; [offset, slots*tail_idx, tail_idx]
     add                    ; [slot, tail_idx]
 
     ;; Slot 0: source address.
@@ -382,6 +382,8 @@ accum_loop:
     jump @accum_loop       ; [i, count, head_idx, tail_idx]
 
 update_head:               ; [i, count, head_idx, tail_idx]
+    ;; End of loop, so i == count. The count read is added to the head index,
+    ;; and the i that stays on the stack is the count.
     swap2                  ; [head_idx, count, i, tail_idx]
     add                    ; [new_head_idx, count, tail_idx]
 
