@@ -2,7 +2,7 @@
 ;;; registrations of post-quantum material for builders.
 ;;;
 ;;; A caller (expected to be a builder's execution address) submits a 48-byte
-;;; builder public key, 32 bytes of post-quantum material and a 2404-byte
+;;; builder public key, 32 bytes of post-quantum material and a 1556-byte
 ;;; leanXMSS proof of possession. The contract charges a fee, checks the proof
 ;;; and queues a record of
 ;;;
@@ -63,7 +63,7 @@
 #define SLOTS_PER_ITEM = 4 ; (addr, pk[0:32], pk[32:48]++data[0:16], data[16:32])
 
 ;;; The proof of possession follows the input in calldata.
-#define PROOF_SIZE = 2404  ; the size of a leanXMSS signature
+#define PROOF_SIZE = 1556  ; the size of a leanXMSS signature
 #define REQUEST_SIZE = INPUT_SIZE + PROOF_SIZE ; the size of (pubkey ++ pq_data ++ proof)
 
 #define XMSS_PUBKEY_OFFSET = 48 ; the leanXMSS public key is pq_data
@@ -158,7 +158,7 @@ handle_input:
     ;;  +--------+---------+-------+
     ;;  | pubkey | pq_data | proof |
     ;;  +--------+---------+-------+
-    ;;      48        32      2404
+    ;;      48        32      1556
 
     ;; Check that the value covers the fee.
     callvalue              ; [callvalue, req_fee]
@@ -172,8 +172,8 @@ handle_input:
     ;; the request.
 
     ;; The proof has to be at leaf 0, and the verifier accepts a signature at
-    ;; any reserved leaf, so the contract checks the leaf here. The leaf index
-    ;; is the first four bytes of the proof.
+    ;; any leaf, so the contract checks the leaf here. The leaf index is the
+    ;; first four bytes of the proof.
     push INPUT_SIZE        ; [proof_offset]
     calldataload           ; [proof[0:32]]
     push 224               ; [224, proof[0:32]]

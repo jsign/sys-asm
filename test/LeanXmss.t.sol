@@ -4,518 +4,61 @@ pragma solidity ^0.8.13;
 import "./Test.sol";
 import {Vm} from "forge-std/Vm.sol";
 
-// The address the tests put the wrapper of the leanXMSS verifier at, and the
-// one for a wrapper with a bit taken out of the mask of its index check.
+// The address the tests put a wrapper of the leanXMSS verifier at.
 address constant leanXmss = 0x000000000000000000000000000000000000CcCc;
-address constant leanXmssOtherMask = 0x000000000000000000000000000000000000cCCD;
 
 uint256 constant key_size = 32;
 uint256 constant message_size = 32;
-uint256 constant signature_size = 2404;
+uint256 constant signature_size = 1556;
 
-// The reserved leaves of a key are its first 2^15, XMSS_RESERVED_LEAVES in the
-// consensus specs.
-uint32 constant reserved_leaves = 1 << 15;
+// The gas a call to a wrapper gets. A verification takes about 17k.
+uint256 constant wrapper_gas = 1_000_000;
 
-string constant ethlib_dir = "test/vectors/ethlib/xmss/verify";
+// The copy of the vectors of leanxmss-evm-verifier that scripts/pq_vectors.sh
+// makes. Its README.md says what the files are, and the format.md next to the
+// cases of a suite says how each one is built.
+string constant vectors_dir = "test/vectors/leanxmss/";
 
-// The vectors that scripts/pq_vectors.sh copies from leanxmss-evm-verifier.
-// The cases are in the format of EthLib's, and the format.md next to them
-// there says how each one is built.
-string constant leaf0_dir = "test/vectors/pq_proof_of_possession/leaf0/verify";
-string constant leaf_last_dir = "test/vectors/pq_proof_of_possession/leaf_last/verify";
-string constant leaf_mixed_dir = "test/vectors/pq_proof_of_possession/leaf_mixed/verify";
-string constant reserved_dir = "test/vectors/pq_proof_of_possession/reserved/verify";
-string constant index_check_dir = "test/vectors/pq_proof_of_possession/index_check/verify";
-string constant proofs_file = "test/vectors/pq_proof_of_possession/leanxmss_pop.json";
+// What the spec answers for a case: true, false, or null for a field of the
+// wrong length. A verifier rejects the last two.
+enum Output {
+  True,
+  False,
+  Null
+}
 
-// VerifyCase is a test vector in the format of EthLib's leanXMSS `verify`
-// cases: a directory named after the case, with a data.yaml in it.
+// VerifyCase is a test vector: a directory with a data.yaml in it.
 struct VerifyCase {
-  string name;
+  // The directory of the case, from vectors_dir.
+  string path;
   bytes key;
   bytes message;
   bytes signature;
-  // Whether the signature verifies. It is also false when the output is null,
-  // which is what a case with an input of the wrong length has.
-  bool output;
+  Output output;
 }
 
-// LeanXmssTest tests the leanXMSS verifier of src/common/leanxmss.eas through
-// its wrapper, src/common/leanxmss_test.eas. The wrapper takes
-// key ++ message ++ signature as calldata. It returns the word 1 when the
-// signature verifies at a reserved leaf, and reverts with no data otherwise.
-contract LeanXmssTest is Test {
-  function setUp() public {
-    vm.etch(leanXmss, vm.parseBytes(vm.readFile("bytecode/leanxmss_test/main.hex")));
+// Family is a family of cases of a suite, with the number of its cases.
+struct Family {
+  string suite;
+  string name;
+  uint256 count;
+}
+
+// LeanXmssVectors reads the vectors.
+abstract contract LeanXmssVectors is Test {
+  uint256 constant case_count = 754;
+  uint256 constant valid_count = 232;
+
+  // casePaths returns the directory of every case, from cases.json, which is
+  // the list of them.
+  function casePaths() internal view returns (string[] memory) {
+    return strings(vm.readFile(string.concat(vectors_dir, "cases.json")), ".cases[*].path");
   }
 
-  // testEthLibCases runs EthLib's `verify` cases. The verifier only accepts a
-  // signature at a reserved leaf, and two of the cases are at one, leaf 0:
-  // valid_first_leaf, which it accepts, and zero_inputs. Of the other 38, four
-  // have a field of the wrong length and 34 are at a leaf that isn't reserved.
-  // So today these cases cover one accepted signature, the size of the
-  // calldata and the check of the leaf index. testLeafZeroCases and the two
-  // tests after it cover the checks that come after it, testReservedLeafCases
-  // the other reserved leaves and testIndexCheckCases the check of the index.
-  function testEthLibCases() public {
-    VerifyCase[] memory cases = loadCases(ethlib_dir);
-    assertEq(cases.length, 40, "unexpected number of cases");
-
-    uint256 accepted;
-    uint256 atReservedLeaf;
-    for (uint256 i = 0; i < cases.length; i++) {
-      VerifyCase memory c = cases[i];
-      if (expected(c)) {
-        assertEq(c.name, "verify_valid_first_leaf", "unexpected accepted case");
-        accepted++;
-      }
-      if (rightSize(c) && leafIndex(c) < reserved_leaves) {
-        assertEq(leafIndex(c), 0, c.name);
-        atReservedLeaf++;
-      }
-      check(c);
-    }
-    assertEq(accepted, 1, "expected one accepted case");
-    assertEq(atReservedLeaf, 2, "unexpected number of cases at a reserved leaf");
-  }
-
-  // testLeafZeroCases runs the `verify` cases at leaf 0, where every node of
-  // the bottom path is a left child. The name of a case starts with its kind:
-  //
-  //  - valid: signatures that verify. The chain loop has a block for each of
-  //    the four positions of a chain in a byte of the digest, and a block
-  //    branches on the digit. In each layer, these signatures have each digit
-  //    at each position.
-  //  - last_chains: signatures that verify, with each digit at each of the
-  //    last two chains in each layer. The loop ends after those two.
-  //  - other_top: a valid signature with other chain values and siblings in
-  //    its top layer. It verifies under the root it now reaches, and not under
-  //    the old one.
-  //  - past_all_106, past_first_106 and sum: the digest of one layer isn't a
-  //    codeword, and that is all that is wrong with the signature. A digit past
-  //    the 58th isn't zero, or the digits don't sum to 106.
-  function testLeafZeroCases() public {
-    checkLeafCases(leaf0_dir, "verify_leaf0_", 0);
-  }
-
-  // testLastLeafCases runs the same cases at the last reserved leaf, where
-  // every node of the bottom path is a right child.
-  function testLastLeafCases() public {
-    checkLeafCases(leaf_last_dir, "verify_leaf_last_", reserved_leaves - 1);
-  }
-
-  // testMixedLeafCases runs the same cases at the leaf 0x5aa5, where 8 of the
-  // nodes of the bottom path are right children.
-  function testMixedLeafCases() public {
-    checkLeafCases(leaf_mixed_dir, "verify_leaf_mixed_", 0x5aa5);
-  }
-
-  // testReservedLeafCases runs the `verify` cases at the reserved leaves and
-  // past them. Every one is a signature by leanVM that verifies, so the
-  // verifier accepts it when its leaf is reserved. The index of a reserved
-  // leaf has 15 bits, and bit l says whether the node of level l on the path
-  // of the bottom layer is a right child. The name of a case is
-  // verify_reserved_ and its kind. Under the first key:
-  //
-  //  - bit: only one of the 15 bits is set, so one node of the path is a right
-  //    child. There is a case for each bit.
-  //  - all_but_bit: only one of the 15 bits is clear, so one node of the path
-  //    is a left child. There is a case for each bit.
-  //  - last: the last reserved leaf, with the 15 bits set.
-  //  - past_bit: the leaf 2^k, for each of the 17 bits past those 15. It isn't
-  //    reserved, so the verifier rejects a signature that verifies.
-  //
-  // Under the second key, drawn is 16 reserved leaves drawn from a hash. And
-  // under each of six more keys, from key_c to key_h: the first reserved leaf,
-  // the last, four drawn ones, and past, a leaf drawn from the ones that
-  // follow them in the first bottom tree.
-  function testReservedLeafCases() public {
-    assertEq(loadCases(reserved_dir).length, 106, "unexpected number of cases");
-
-    for (uint256 k = 0; k < 15; k++) {
-      checkReservedCase(string.concat("bit_", vm.toString(k)), 1 << k);
-      checkReservedCase(string.concat("all_but_bit_", vm.toString(k)), (reserved_leaves - 1) ^ (1 << k));
-    }
-    checkReservedCase("last", reserved_leaves - 1);
-    for (uint256 k = 15; k < 32; k++) {
-      VerifyCase memory c = loadReservedCase(string.concat("past_bit_", vm.toString(k)));
-      assertEq(leafIndex(c), 1 << k, c.name);
-      reject(inputOf(c), c.name);
-    }
-
-    for (uint256 i = 0; i < 16; i++) {
-      checkDrawnCase(string.concat("drawn_", vm.toString(i)));
-    }
-
-    string[6] memory keys = ["key_c_", "key_d_", "key_e_", "key_f_", "key_g_", "key_h_"];
-    for (uint256 i = 0; i < keys.length; i++) {
-      checkReservedCase(string.concat(keys[i], "first"), 0);
-      checkReservedCase(string.concat(keys[i], "last"), reserved_leaves - 1);
-      for (uint256 j = 0; j < 4; j++) {
-        checkDrawnCase(string.concat(keys[i], "drawn_", vm.toString(j)));
-      }
-      VerifyCase memory c = loadReservedCase(string.concat(keys[i], "past"));
-      assertTrue(leafIndex(c) >= reserved_leaves && leafIndex(c) < 1 << 16, c.name);
-      reject(inputOf(c), c.name);
-    }
-  }
-
-  // testIndexCheckCases runs the cases that only the check of the leaf index
-  // rejects. The verifier checks the index first, and what it does after that
-  // only follows the spec for a reserved leaf. So a signature that verifies at
-  // a leaf from 2^16 on is rejected with or without the check, and says
-  // nothing about it.
-  //
-  // The case of bit k, from 16 to 31, is at the leaf 2^k. Its signature
-  // doesn't verify. It is built to pass everything the verifier does after the
-  // check of the index. So the verifier accepts it once the bit of 2^k is
-  // taken out of the mask of the check, and not with another of those 16 bits
-  // taken out.
-  //
-  // For the bit of 2^15 the signatures by leanVM are enough: the verifier
-  // accepts the ones from 2^15 to 2^16 - 1 once that bit is taken out.
-  function testIndexCheckCases() public {
-    assertEq(loadCases(index_check_dir).length, 16, "unexpected number of cases");
-
-    VerifyCase[] memory cases = new VerifyCase[](16);
-    for (uint256 k = 16; k < 32; k++) {
-      VerifyCase memory c = loadCase(string.concat(index_check_dir, "/verify_index_check_bit_", vm.toString(k)));
-      assertTrue(rightSize(c) && !c.output, c.name);
-      assertEq(leafIndex(c), 1 << k, c.name);
-      reject(inputOf(c), c.name);
-      cases[k - 16] = c;
-    }
-    for (uint256 k = 16; k < 32; k++) {
-      etchWithoutMaskBit(k);
-      for (uint256 i = 0; i < cases.length; i++) {
-        string memory err = string.concat(cases[i].name, " without the bit of 2^", vm.toString(k));
-        assertEq(verifies(leanXmssOtherMask, inputOf(cases[i]), err), i == k - 16, err);
-      }
-    }
-
-    etchWithoutMaskBit(15);
-    string[7] memory past = ["past_bit_15", "key_c_past", "key_d_past", "key_e_past", "key_f_past", "key_g_past", "key_h_past"];
-    for (uint256 i = 0; i < past.length; i++) {
-      VerifyCase memory c = loadReservedCase(past[i]);
-      reject(inputOf(c), c.name);
-      assertTrue(verifies(leanXmssOtherMask, inputOf(c), c.name), c.name);
-    }
-  }
-
-  // testProofVectors runs the signatures of leanxmss_pop.json, which the tests
-  // of the registration contracts send as proofs. Each one has the message it
-  // signs:
-  //
-  //  - The three proofs, leafOne, lastReservedLeaf and the 15 signatures of
-  //    leafPowersOfTwo are at reserved leaves, and the verifier accepts them.
-  //    leafPowersOfTwo has one at each leaf 2^k below 2^15. The contracts only
-  //    accept the three proofs, which are at leaf 0.
-  //  - noDomain is a signature of another message than the one of a proof. The
-  //    verifier accepts it, and the contracts reject it since they compute the
-  //    message.
-  //  - notReservedLeaf is at the first leaf that isn't reserved. The verifier
-  //    rejects it, and accepts it once the bit of 2^15 is taken out of the
-  //    mask.
-  function testProofVectors() public {
-    string memory vectors = vm.readFile(proofs_file);
-    assertEq(vm.parseJsonUint(vectors, ".reservedLeaves"), reserved_leaves);
-
-    for (uint256 i = 0; i < 3; i++) {
-      accept(proofInput(vectors, string.concat(".proofs[", vm.toString(i), "]"), 0), "a proof");
-    }
-    accept(proofInput(vectors, ".leafOne", 1), "leafOne");
-    accept(proofInput(vectors, ".lastReservedLeaf", reserved_leaves - 1), "lastReservedLeaf");
-    for (uint256 k = 0; k < 15; k++) {
-      string memory key = string.concat(".leafPowersOfTwo[", vm.toString(k), "]");
-      accept(proofInput(vectors, key, 1 << k), key);
-    }
-    accept(proofInput(vectors, ".noDomain", 0), "noDomain");
-
-    bytes memory input = proofInput(vectors, ".notReservedLeaf", reserved_leaves);
-    reject(input, "notReservedLeaf");
-    etchWithoutMaskBit(15);
-    assertTrue(verifies(leanXmssOtherMask, input, "notReservedLeaf"), "notReservedLeaf without the bit of 2^15");
-  }
-
-  // testChangedBit checks that a valid input with one bit changed is rejected,
-  // for every bit of it. The input is key ++ message ++ signature:
-  //
-  //   +------+-----------+---------+-------+--------------+-----------+
-  //   | root | parameter | message | index | bottom layer | top layer |
-  //   +------+-----------+---------+-------+--------------+-----------+
-  //      16       16          32       4         1200          1200
-  //
-  // and a layer is a randomizer, 58 chain values and 16 siblings of 16 bytes
-  // each. So the bottom layer starts at byte 68 and the top one at byte 1268.
-  function testChangedBit() public {
-    checkChangedBit(validInput());
-  }
-
-  // testChangedBitAtReservedLeaf does the same for two inputs at reserved
-  // leaves other than leaf 0, where every node of the bottom path is a left
-  // child. At the last reserved leaf every one is a right child, and at the
-  // drawn leaf some are. A changed bit of the index gives another reserved
-  // leaf, or a leaf that isn't reserved.
-  function testChangedBitAtReservedLeaf() public {
-    VerifyCase memory c = loadReservedCase("last");
-    assertEq(leafIndex(c), reserved_leaves - 1, c.name);
-    accept(inputOf(c), c.name);
-    checkChangedBit(inputOf(c));
-
-    c = loadReservedCase("drawn_0");
-    assertTrue(leafIndex(c) != 0 && leafIndex(c) != reserved_leaves - 1, c.name);
-    accept(inputOf(c), c.name);
-    checkChangedBit(inputOf(c));
-  }
-
-  // testChangedIndexBitAtReservedLeaves checks that a signature at a reserved
-  // leaf is rejected with one bit of its index changed, for each of the 32
-  // bits and each of the 83 cases at a reserved leaf. The index is then of
-  // another leaf, reserved or not, and the signature isn't one at that leaf.
-  function testChangedIndexBitAtReservedLeaves() public {
-    VerifyCase[] memory cases = loadCases(reserved_dir);
-    uint256 atReservedLeaf;
-    for (uint256 i = 0; i < cases.length; i++) {
-      VerifyCase memory c = cases[i];
-      if (leafIndex(c) >= reserved_leaves) {
-        continue;
-      }
-      atReservedLeaf++;
-      accept(inputOf(c), c.name);
-      checkChangedBits(inputOf(c), 8*(key_size + message_size), 32, c.name);
-    }
-    assertEq(atReservedLeaf, 83, "unexpected number of cases at a reserved leaf");
-  }
-
-  // testInputSize checks that calldata of any size other than an input's is
-  // rejected: a valid input cut short, or with zeros after it. The sizes
-  // include no calldata, a key and a message with no signature, and an input
-  // one byte short or one byte long.
-  function testInputSize() public {
-    bytes memory valid = validInput();
-    bytes memory input = bytes.concat(valid, new bytes(valid.length));
-    for (uint256 size = 0; size <= 2*valid.length; size++) {
-      if (size == valid.length) {
-        continue;
-      }
-      assembly {
-        mstore(input, size)
-      }
-      reject(input, string.concat("calldata of ", vm.toString(size), " bytes"));
-    }
-  }
-
-  // testOnes checks that an input of 0xff bytes at leaf 0 is rejected. The one
-  // of zero bytes is EthLib's zero_inputs.
-  function testOnes() public {
-    bytes memory input = new bytes(key_size + message_size + signature_size);
-    for (uint256 i = 0; i < input.length; i++) {
-      input[i] = 0xff;
-    }
-    for (uint256 i = 0; i < 4; i++) {
-      input[key_size + message_size + i] = 0;
-    }
-    reject(input, "an input of 0xff bytes");
-  }
-
-  // --------------------------------------------------------------------------
-  // helpers ------------------------------------------------------------------
-  // --------------------------------------------------------------------------
-
-  // check calls the wrapper with the three fields of a case as calldata. It
-  // asserts that the wrapper accepts the case when it should, and that it
-  // rejects it when it shouldn't.
-  function check(VerifyCase memory c) internal {
-    // A field of the wrong length must give calldata of the wrong size. With
-    // the right size, the wrapper would read the fields at other offsets.
-    if (!rightSize(c)) {
-      assertTrue(inputOf(c).length != key_size + message_size + signature_size, c.name);
-    }
-
-    if (expected(c)) {
-      accept(inputOf(c), c.name);
-    } else {
-      reject(inputOf(c), c.name);
-    }
-  }
-
-  // checkLeafCases runs the 66 cases of a directory, which are at one leaf
-  // and have the kinds that testLeafZeroCases describes.
-  function checkLeafCases(string memory dir, string memory prefix, uint256 leaf) internal {
-    string[6] memory kinds = ["valid_", "last_chains_", "other_top_", "past_all_106_", "past_first_106_", "sum_"];
-    uint8[6] memory counts = [4, 4, 2, 26, 24, 6];
-    uint256[6] memory found;
-
-    VerifyCase[] memory cases = loadCases(dir);
-    assertEq(cases.length, 66, "unexpected number of cases");
-    for (uint256 i = 0; i < cases.length; i++) {
-      VerifyCase memory c = cases[i];
-      assertTrue(rightSize(c) && leafIndex(c) == leaf, c.name);
-
-      bool valid;
-      for (uint256 k = 0; k < kinds.length; k++) {
-        if (vm.indexOf(c.name, string.concat(prefix, kinds[k])) == 0) {
-          found[k]++;
-          valid = k < 2;
-        }
-      }
-      bool newRoot = keccak256(bytes(c.name)) == keccak256(bytes(string.concat(prefix, "other_top_new_root")));
-      assertEq(c.output, valid || newRoot, c.name);
-      check(c);
-    }
-    for (uint256 k = 0; k < kinds.length; k++) {
-      assertEq(found[k], counts[k], kinds[k]);
-    }
-  }
-
-  // checkChangedBit asserts that the wrapper rejects an input with one bit
-  // changed, for every bit of it.
-  function checkChangedBit(bytes memory data) internal {
-    checkChangedBits(data, 0, 8*data.length, "an input");
-  }
-
-  // checkChangedBits asserts that the wrapper rejects an input with one bit
-  // changed, for each of the count bits that start at bit first.
-  function checkChangedBits(bytes memory data, uint256 first, uint256 count, string memory name) internal {
-    for (uint256 bit = first; bit < first + count; bit++) {
-      bytes1 mask = bytes1(uint8(0x80 >> (bit % 8)));
-      data[bit / 8] ^= mask;
-      reject(data, string.concat(name, " with bit ", vm.toString(bit % 8), " of byte ", vm.toString(bit / 8), " changed"));
-      data[bit / 8] ^= mask;
-    }
-  }
-
-  // checkReservedCase asserts that the case of that name is at the given leaf,
-  // which is reserved, and that the wrapper accepts it.
-  function checkReservedCase(string memory name, uint256 leaf) internal {
-    VerifyCase memory c = loadReservedCase(name);
-    assertEq(leafIndex(c), leaf, c.name);
-    assertLt(leaf, reserved_leaves, c.name);
-    accept(inputOf(c), c.name);
-  }
-
-  // checkDrawnCase asserts that the case of that name is at a reserved leaf,
-  // and that the wrapper accepts it.
-  function checkDrawnCase(string memory name) internal {
-    VerifyCase memory c = loadReservedCase(name);
-    assertLt(leafIndex(c), reserved_leaves, c.name);
-    accept(inputOf(c), c.name);
-  }
-
-  // loadReservedCase reads one of the cases at the reserved leaves and past
-  // them, by its name, and checks that its signature verifies.
-  function loadReservedCase(string memory name) internal view returns (VerifyCase memory c) {
-    c = loadCase(string.concat(reserved_dir, "/verify_reserved_", name));
-    assertTrue(rightSize(c) && c.output, c.name);
-  }
-
-  // inputOf returns the input of a case: its three fields.
-  function inputOf(VerifyCase memory c) internal pure returns (bytes memory) {
-    return bytes.concat(c.key, c.message, c.signature);
-  }
-
-  // proofInput returns the input of a signature of leanxmss_pop.json: its
-  // leanXMSS key, the message it signs and the signature. It checks the leaf
-  // the vectors say it is at.
-  function proofInput(string memory vectors, string memory key, uint256 leaf) internal pure returns (bytes memory) {
-    assertEq(vm.parseJsonUint(vectors, string.concat(key, ".leafIndex")), leaf, key);
-    VerifyCase memory c;
-    c.key = vm.parseJsonBytes(vectors, string.concat(key, ".xmssPubkey"));
-    c.message = vm.parseJsonBytes(vectors, string.concat(key, ".message"));
-    c.signature = vm.parseJsonBytes(vectors, string.concat(key, ".signature"));
-    assertTrue(rightSize(c) && leafIndex(c) == leaf, key);
-    return inputOf(c);
-  }
-
-  // etchWithoutMaskBit puts at leanXmssOtherMask the wrapper with one bit
-  // taken out of the mask of its index check: the bit of 2^bit of the leaf
-  // index, from 15 to 31. The mask is the operand of the only PUSH3 0x80ffff
-  // of the code. Its three bytes are for the last three bytes of the index, in
-  // the order they have in the signature.
-  function etchWithoutMaskBit(uint256 bit) internal {
-    bytes memory code = leanXmss.code;
-    uint256 found;
-    uint256 operand;
-    for (uint256 i = 0; i + 4 <= code.length; i++) {
-      if (code[i] == 0x62 && code[i+1] == 0x80 && code[i+2] == 0xff && code[i+3] == 0xff) {
-        found++;
-        operand = i + 1;
-      }
-    }
-    assertEq(found, 1, "expected one mask in the code");
-
-    bytes1 b = bytes1(uint8(1 << (bit % 8)));
-    assertTrue(bit >= 15 && bit < 32 && code[operand + bit / 8 - 1] & b != 0, "expected a bit of the mask");
-    code[operand + bit / 8 - 1] ^= b;
-    vm.etch(leanXmssOtherMask, code);
-  }
-
-  // accept asserts that the wrapper returns the word 1 for an input.
-  function accept(bytes memory input, string memory err) internal {
-    assertTrue(verifies(leanXmss, input, err), err);
-  }
-
-  // reject asserts that the wrapper reverts with no data for an input.
-  function reject(bytes memory input, string memory err) internal {
-    assertFalse(verifies(leanXmss, input, err), err);
-  }
-
-  // verifies calls a wrapper with an input and returns whether it accepts it.
-  // A wrapper returns the word 1 or reverts with no data.
-  function verifies(address wrapper, bytes memory input, string memory err) internal returns (bool ret) {
-    bytes memory data;
-    (ret, data) = wrapper.call(input);
-    if (ret) {
-      assertEq(data, abi.encode(uint256(1)), err);
-    } else {
-      assertEq(data.length, 0, err);
-    }
-  }
-
-  // validInput returns the input of valid_first_leaf, EthLib's valid case at
-  // leaf 0, after checking that the wrapper accepts it.
-  function validInput() internal returns (bytes memory data) {
-    VerifyCase memory c = loadCase(string.concat(ethlib_dir, "/verify_valid_first_leaf"));
-    data = inputOf(c);
-    accept(data, c.name);
-  }
-
-  // expected returns whether the wrapper accepts a case: its signature
-  // verifies and is at a reserved leaf.
-  function expected(VerifyCase memory c) internal pure returns (bool) {
-    return c.output && leafIndex(c) < reserved_leaves;
-  }
-
-  // leafIndex returns the leaf index of a case's signature, which is its
-  // first four bytes, little-endian.
-  function leafIndex(VerifyCase memory c) internal pure returns (uint32) {
-    bytes memory s = c.signature;
-    return uint32(uint8(s[0])) | uint32(uint8(s[1])) << 8 | uint32(uint8(s[2])) << 16 | uint32(uint8(s[3])) << 24;
-  }
-
-  // rightSize returns whether the three fields of a case have the size the
-  // wrapper reads them with.
-  function rightSize(VerifyCase memory c) internal pure returns (bool) {
-    return c.key.length == key_size && c.message.length == message_size && c.signature.length == signature_size;
-  }
-
-  // loadCases reads the cases of a directory, which has one directory per case.
-  function loadCases(string memory dir) internal view returns (VerifyCase[] memory cases) {
-    Vm.DirEntry[] memory entries = vm.readDir(dir);
-    uint256 count;
-    for (uint256 i = 0; i < entries.length; i++) {
-      if (entries[i].isDir) {
-        count++;
-      }
-    }
-    cases = new VerifyCase[](count);
-    count = 0;
-    for (uint256 i = 0; i < entries.length; i++) {
-      if (entries[i].isDir) {
-        cases[count++] = loadCase(entries[i].path);
-      }
-    }
+  // strings returns the strings that a path with several matches gives in a
+  // JSON document.
+  function strings(string memory json, string memory key) internal pure returns (string[] memory) {
+    return abi.decode(vm.parseJson(json, key), (string[]));
   }
 
   // loadCase reads the data.yaml of a case:
@@ -529,23 +72,483 @@ contract LeanXmssTest is Test {
   // The file has no other quotes, so they split it into the three hex strings
   // and the fixed text around them.
   function loadCase(string memory path) internal view returns (VerifyCase memory c) {
-    string[] memory dirs = vm.split(path, "/");
-    c.name = dirs[dirs.length - 1];
-
-    string[] memory parts = vm.split(vm.readFile(string.concat(path, "/data.yaml")), "'");
-    assertEq(parts.length, 7, c.name);
-    assertEq(parts[0], "input:\n  public_key: ", c.name);
-    assertEq(parts[2], "\n  message: ", c.name);
-    assertEq(parts[4], "\n  signature: ", c.name);
+    c.path = path;
+    string[] memory parts = vm.split(vm.readFile(string.concat(vectors_dir, path, "/data.yaml")), "'");
+    assertEq(parts.length, 7, path);
+    assertEq(parts[0], "input:\n  public_key: ", path);
+    assertEq(parts[2], "\n  message: ", path);
+    assertEq(parts[4], "\n  signature: ", path);
     c.key = vm.parseBytes(parts[1]);
     c.message = vm.parseBytes(parts[3]);
     c.signature = vm.parseBytes(parts[5]);
 
     bytes32 output = keccak256(bytes(parts[6]));
     if (output == keccak256("\noutput: true\n")) {
-      c.output = true;
-    } else if (output != keccak256("\noutput: false\n")) {
-      assertEq(parts[6], "\noutput: null\n", c.name);
+      c.output = Output.True;
+    } else if (output == keccak256("\noutput: false\n")) {
+      c.output = Output.False;
+    } else {
+      assertEq(parts[6], "\noutput: null\n", path);
+      c.output = Output.Null;
     }
+  }
+
+  // leafIndex returns the leaf index of a signature, which is its first four
+  // bytes, little-endian.
+  function leafIndex(bytes memory s) internal pure returns (uint32) {
+    return uint32(uint8(s[0])) | uint32(uint8(s[1])) << 8 | uint32(uint8(s[2])) << 16 | uint32(uint8(s[3])) << 24;
+  }
+
+  // rightSize returns whether the three fields of a case have the sizes of
+  // the spec.
+  function rightSize(VerifyCase memory c) internal pure returns (bool) {
+    return c.key.length == key_size && c.message.length == message_size && c.signature.length == signature_size;
+  }
+
+  function eq(string memory a, string memory b) internal pure returns (bool) {
+    return keccak256(bytes(a)) == keccak256(bytes(b));
+  }
+
+  // numbered returns a name followed by a number in two digits.
+  function numbered(string memory name, uint256 k) internal pure returns (string memory) {
+    return string.concat(name, k < 10 ? "0" : "", vm.toString(k));
+  }
+}
+
+// LeanXmssVectorsTest checks that the copy of the vectors has the cases that
+// the tests of the verifier count on. leanxmss-evm-verifier checks every case
+// against the spec, and the copy has its sums. So these tests only say which
+// suites and families are there, and at which leaves the valid cases are that
+// are named after their leaf.
+contract LeanXmssVectorsTest is LeanXmssVectors {
+  // families returns the families that the vectors have, in the order of
+  // cases.json. The first three are leanVM's 12 cases, and the others are the
+  // suites of leanxmss-evm-verifier.
+  function families() internal pure returns (Family[] memory f) {
+    f = new Family[](52);
+    uint256 n;
+    f[n++] = Family("leanvm", "valid", 1);
+    f[n++] = Family("leanvm", "changed_byte", 9);
+    f[n++] = Family("leanvm", "digit_sum", 2);
+    f[n++] = Family("valid", "bit", 32);
+    f[n++] = Family("valid", "all_but_bit", 32);
+    f[n++] = Family("valid", "low_ones", 29);
+    f[n++] = Family("valid", "high_ones", 29);
+    f[n++] = Family("valid", "named", 16);
+    f[n++] = Family("valid", "drawn", 32);
+    f[n++] = Family("valid", "arms_leaf0", 23);
+    f[n++] = Family("valid", "range", 16);
+    f[n++] = Family("valid", "top_split", 2);
+    f[n++] = Family("valid", "unusual_bytes", 11);
+    f[n++] = Family("valid", "zero_in_root", 2);
+    f[n++] = Family("valid", "from_starts", 3);
+    f[n++] = Family("valid", "refilled", 3);
+    f[n++] = Family("leaf_index", "changed_bit", 96);
+    f[n++] = Family("leaf_index", "reversed_bytes", 1);
+    f[n++] = Family("codeword", "off_by_one", 6);
+    f[n++] = Family("codeword", "bit_of_sum", 6);
+    f[n++] = Family("codeword", "low_bits_of_sum", 6);
+    f[n++] = Family("codeword", "old_target", 4);
+    f[n++] = Family("codeword", "steps", 2);
+    f[n++] = Family("codeword", "wrong_constant", 2);
+    f[n++] = Family("tampered", "randomizer_bit", 6);
+    f[n++] = Family("tampered", "message_bit", 6);
+    f[n++] = Family("tampered", "parameter_bit", 6);
+    f[n++] = Family("tampered", "other_codeword", 3);
+    f[n++] = Family("tampered", "chain_value_bit", 66);
+    f[n++] = Family("tampered", "sibling_bit", 45);
+    f[n++] = Family("tampered", "other_key", 6);
+    f[n++] = Family("tampered", "other_message", 3);
+    f[n++] = Family("transplant", "walked_chain", 24);
+    f[n++] = Family("transplant", "swapped_chain_values", 9);
+    f[n++] = Family("transplant", "swapped_siblings", 9);
+    f[n++] = Family("transplant", "two_signatures", 16);
+    f[n++] = Family("root", "zero_root_early_exit", 5);
+    f[n++] = Family("root", "zero_root", 3);
+    f[n++] = Family("root", "zero_key", 1);
+    f[n++] = Family("root", "changed_bit", 26);
+    f[n++] = Family("root", "folded_halves", 5);
+    f[n++] = Family("root", "swapped_children", 12);
+    f[n++] = Family("root", "value_on_the_way", 99);
+    f[n++] = Family("root", "swapped_halves_of_key", 3);
+    f[n++] = Family("root", "refilled", 3);
+    f[n++] = Family("length", "shorter", 2);
+    f[n++] = Family("length", "longer", 13);
+    f[n++] = Family("length", "old_size", 2);
+    f[n++] = Family("length", "key_or_message", 5);
+    f[n++] = Family("degenerate", "same_byte", 2);
+    f[n++] = Family("full_key", "next_leaf", 1);
+    f[n++] = Family("full_key", "two_signatures", 8);
+    assertEq(n, f.length);
+  }
+
+  // testFamilies checks that cases.json lists the families above, each with
+  // that many cases, and that each case is in the directory of its suite.
+  function testFamilies() public view {
+    string memory list = vm.readFile(string.concat(vectors_dir, "cases.json"));
+    string[] memory paths = strings(list, ".cases[*].path");
+    string[] memory suites = strings(list, ".cases[*].suite");
+    string[] memory names = strings(list, ".cases[*].family");
+    assertEq(paths.length, case_count, "unexpected number of cases");
+
+    Family[] memory f = families();
+    uint256 i;
+    for (uint256 k = 0; k < f.length; k++) {
+      string memory dir = eq(f[k].suite, "leanvm") ? "leanvm/xmss/verify/" : string.concat("verify/", f[k].suite, "/");
+      for (uint256 end = i + f[k].count; i < end; i++) {
+        assertEq(suites[i], f[k].suite, paths[i]);
+        assertEq(names[i], f[k].name, paths[i]);
+        assertEq(vm.indexOf(paths[i], dir), 0, paths[i]);
+      }
+    }
+    assertEq(i, case_count, "unexpected number of cases");
+  }
+
+  // testDirectories checks that the copy has a directory for each case of
+  // cases.json and no other: leanVM's are the directories of
+  // leanvm/xmss/verify, and the others the ones of each directory of verify.
+  function testDirectories() public view {
+    string[] memory paths = casePaths();
+    for (uint256 i = 0; i < paths.length; i++) {
+      assertTrue(vm.isFile(string.concat(vectors_dir, paths[i], "/data.yaml")), paths[i]);
+    }
+
+    uint256 found = directories(string.concat(vectors_dir, "leanvm/xmss/verify"));
+    Vm.DirEntry[] memory suites = vm.readDir(string.concat(vectors_dir, "verify"));
+    assertEq(suites.length, 9, "unexpected number of suites");
+    for (uint256 i = 0; i < suites.length; i++) {
+      found += directories(suites[i].path);
+    }
+    assertEq(found, case_count, "unexpected number of directories");
+  }
+
+  // directories returns how many directories a directory has. Every other
+  // entry of it has to be its format.md.
+  function directories(string memory dir) internal view returns (uint256 count) {
+    Vm.DirEntry[] memory entries = vm.readDir(dir);
+    for (uint256 i = 0; i < entries.length; i++) {
+      if (entries[i].isDir) {
+        count++;
+      }
+    }
+    assertEq(entries.length, count + 1, dir);
+    assertTrue(vm.isFile(string.concat(dir, "/format.md")), dir);
+  }
+
+  // testOutputsAndLeaves checks cases.json against the file of each case: the
+  // output, and the leaf index of the signature. 232 cases verify.
+  function testOutputsAndLeaves() public view {
+    string memory list = vm.readFile(string.concat(vectors_dir, "cases.json"));
+    string[] memory paths = strings(list, ".cases[*].path");
+    uint256[] memory leaves = abi.decode(vm.parseJson(list, ".cases[*].leaf"), (uint256[]));
+    // A null reads as false in a list of every case, so the outputs are read
+    // with a filter each.
+    string[] memory accepted = strings(list, ".cases[?(@.output == true)].path");
+    string[] memory rejected = strings(list, ".cases[?(@.output == false)].path");
+    assertEq(accepted.length, valid_count, "unexpected number of cases that verify");
+
+    uint256[3] memory seen;
+    for (uint256 i = 0; i < paths.length; i++) {
+      VerifyCase memory c = loadCase(paths[i]);
+      if (c.output == Output.True) {
+        assertEq(accepted[seen[0]++], paths[i]);
+      } else if (c.output == Output.False) {
+        assertEq(rejected[seen[1]++], paths[i]);
+      } else {
+        // The spec has no answer when a field has the wrong size, and only
+        // then.
+        assertFalse(rightSize(c), paths[i]);
+        seen[2]++;
+      }
+      if (c.output != Output.Null) {
+        assertTrue(rightSize(c), paths[i]);
+      }
+      // A signature of fewer than four bytes has no leaf, which is a null.
+      assertEq(leaves[i], c.signature.length < 4 ? 0 : leafIndex(c.signature), paths[i]);
+    }
+    assertEq(seen[0], accepted.length);
+    assertEq(seen[1], rejected.length);
+    assertEq(seen[2], 25, "unexpected number of cases with no answer");
+  }
+
+  // testLeavesOfValidCases checks the leaf of the valid cases that are named
+  // after it. The path of the verifier is a loop over the 32 levels, and at
+  // each one a bit of the leaf index says on which side the node goes. These
+  // cases are the ones that take each side at each level:
+  //
+  //  - bit: only one bit of the index is set, so one node is a right child.
+  //  - all_but_bit: only one bit is clear, so one node is a left child.
+  //  - low_ones and high_ones: the low bits set up to one place, and the high
+  //    bits set from one place.
+  //  - named: leaf 0, the last leaf, leanVM's 0xa5c37e19 and other patterns.
+  //  - arms_leaf0: leaf 0, with the chains at other digits.
+  //  - top_split: the last leaf under the left child of the root and the
+  //    first under the right one.
+  function testLeavesOfValidCases() public view {
+    for (uint256 k = 0; k < 32; k++) {
+      checkLeaf(numbered("bit_", k), 1 << k);
+      checkLeaf(numbered("all_but_bit_", k), type(uint32).max ^ (1 << k));
+    }
+    for (uint256 k = 2; k <= 30; k++) {
+      checkLeaf(numbered("low_ones_", k), (1 << k) - 1);
+      checkLeaf(numbered("high_ones_", k), (1 << 32) - (1 << k));
+    }
+
+    uint32[16] memory named = [
+      0x00000000, 0xffffffff, 0xa5c37e19, 0x55555555, 0xaaaaaaaa, 0x5a5a5a5a, 0xa5a5a5a5, 0x00ff00ff,
+      0xff00ff00, 0x01020304, 0x12345678, 0xdeadbeef, 0x00000180, 0x00018000, 0x01800000, 0x80000001
+    ];
+    for (uint256 i = 0; i < named.length; i++) {
+      // The name has the leaf as 8 hex digits.
+      string memory digits = vm.replace(vm.toString(abi.encodePacked(named[i])), "0x", "");
+      checkLeaf(string.concat("leaf_", digits), named[i]);
+    }
+
+    for (uint256 i = 0; i < 23; i++) {
+      checkLeaf(numbered("arms_leaf0_", i), 0);
+    }
+    checkLeaf("top_split_0", 0x7fffffff);
+    checkLeaf("top_split_1", 0x80000000);
+  }
+
+  // checkLeaf asserts that the case of that name of the valid suite verifies
+  // and is at the given leaf.
+  function checkLeaf(string memory name, uint256 leaf) internal view {
+    VerifyCase memory c = loadCase(string.concat("verify/valid/", name));
+    assertTrue(c.output == Output.True, c.path);
+    assertEq(leafIndex(c.signature), leaf, c.path);
+  }
+}
+
+// LeanXmssWrapperTest tests the leanXMSS verifier of src/common/leanxmss.eas
+// through a wrapper around it. A wrapper takes a key, a message and a
+// signature in its calldata. It returns the word 1 when the signature
+// verifies, and reverts with no data otherwise.
+abstract contract LeanXmssWrapperTest is LeanXmssVectors {
+  function setUp() public {
+    vm.etch(leanXmss, vm.parseBytes(vm.readFile(string.concat("bytecode/", bytecodeDir(), "/main.hex"))));
+  }
+
+  // --------------------------------------------------------------------------
+  // the wrapper under test ---------------------------------------------------
+  // --------------------------------------------------------------------------
+
+  function bytecodeDir() internal pure virtual returns (string memory);
+
+  // inputOf returns the calldata of the wrapper for a key, a message and a
+  // signature, of any sizes. The bytes of it that the wrapper doesn't read,
+  // if it has any, are set to filler.
+  function inputOf(bytes memory key, bytes memory message, bytes memory signature, bytes1 filler)
+    internal
+    pure
+    virtual
+    returns (bytes memory);
+
+  // unread returns whether the wrapper doesn't read the byte of its calldata
+  // at the given offset, for a key, a message and a signature of the right
+  // sizes.
+  function unread(uint256 offset) internal pure virtual returns (bool);
+
+  function inputOf(VerifyCase memory c) internal pure returns (bytes memory) {
+    return inputOf(c.key, c.message, c.signature, 0);
+  }
+
+  // --------------------------------------------------------------------------
+  // tests --------------------------------------------------------------------
+  // --------------------------------------------------------------------------
+
+  // testCases runs every case of the vectors. The wrapper accepts the 232
+  // that verify and rejects the others, of which 25 have a field of the wrong
+  // size. The vectors have valid cases at leaves that take each side at each
+  // level of the path, and with each of the 64 chains at each of the 4
+  // digits. Each rejected case is for a mistake that a verifier can make and
+  // still accept every valid signature.
+  function testCases() public view {
+    string[] memory paths = casePaths();
+    assertEq(paths.length, case_count, "unexpected number of cases");
+
+    uint256 accepted;
+    for (uint256 i = 0; i < paths.length; i++) {
+      VerifyCase memory c = loadCase(paths[i]);
+      // A field of the wrong length must give calldata of the wrong size.
+      // With the right size, the wrapper would read the fields at other
+      // offsets.
+      bytes memory input = inputOf(c);
+      assertEq(input.length == inputOf(new bytes(32), new bytes(32), new bytes(1556), 0).length, rightSize(c), c.path);
+
+      assertEq(verifies(input), c.output == Output.True, c.path);
+      if (c.output == Output.True) {
+        accepted++;
+      }
+    }
+    assertEq(accepted, valid_count, "unexpected number of accepted cases");
+  }
+
+  // testUnreadBytes runs every case with the bytes that the wrapper doesn't
+  // read at 0xff, and at a value that changes with the case. The answers are
+  // the same.
+  function testUnreadBytes() public view {
+    string[] memory paths = casePaths();
+    for (uint256 i = 0; i < paths.length; i++) {
+      VerifyCase memory c = loadCase(paths[i]);
+      assertEq(verifies(inputOf(c.key, c.message, c.signature, 0xff)), c.output == Output.True, c.path);
+      assertEq(verifies(inputOf(c.key, c.message, c.signature, bytes1(uint8(0x5a + i)))), c.output == Output.True, c.path);
+    }
+  }
+
+  // The three tests below check that a valid input with one bit changed is
+  // rejected, for every bit of the key, the message and the signature:
+  //
+  //   +------+-----------+---------+-------+------------+--------+----------+
+  //   | root | parameter | message | index | randomizer | values | siblings |
+  //   +------+-----------+---------+-------+------------+--------+----------+
+  //      16       16          32       4         16        1024      512
+  //
+  // A bit that the wrapper doesn't read changes nothing. Every node of the
+  // path is a left child at leaf 0 and a right child at the last leaf.
+  // leanVM's test signature is at the leaf 0xa5c37e19, which has both in each
+  // byte of its index, and it is under a key over every leaf.
+  function testChangedBitAtLeafZero() public view {
+    checkChangedBit("verify/valid/leaf_00000000", 0);
+  }
+
+  function testChangedBitAtLastLeaf() public view {
+    checkChangedBit("verify/valid/leaf_ffffffff", 0xffffffff);
+  }
+
+  function testChangedBitOfLeanVmSignature() public view {
+    checkChangedBit("leanvm/xmss/verify/verify_valid", 0xa5c37e19);
+  }
+
+  // testInputSize checks that calldata of any size other than an input's is
+  // rejected: a valid input cut short, or with zeros after it. The input is
+  // of the valid case whose last sibling is zeros, so a wrapper that doesn't
+  // look at the size accepts it without its last bytes. The sizes go from no
+  // calldata to 1700 bytes, and then the size of an input plus 256 and plus
+  // 65,536, which a comparison of the low bytes of the size takes for the
+  // right one.
+  function testInputSize() public view {
+    VerifyCase memory c = loadCase("verify/valid/last_sibling_zeros");
+    bytes memory valid = inputOf(c);
+    assertTrue(verifies(valid), c.path);
+
+    bytes memory input = bytes.concat(valid, new bytes(65536));
+    for (uint256 size = 0; size <= 1700; size++) {
+      checkSize(input, size, size == valid.length);
+    }
+    checkSize(input, valid.length + 256, false);
+    checkSize(input, valid.length + 65536, false);
+  }
+
+  // testGas logs the gas that the wrapper takes for the three signatures of
+  // the tests of the changed bit, and the least and the most that it takes
+  // over the cases that verify.
+  function testGas() public {
+    emit log_named_uint("gas at leaf 0", gasOf("verify/valid/leaf_00000000"));
+    emit log_named_uint("gas at the last leaf", gasOf("verify/valid/leaf_ffffffff"));
+    emit log_named_uint("gas of leanVM's signature", gasOf("leanvm/xmss/verify/verify_valid"));
+
+    string[] memory paths = strings(vm.readFile(string.concat(vectors_dir, "cases.json")), ".cases[?(@.output == true)].path");
+    uint256 least = type(uint256).max;
+    uint256 most;
+    for (uint256 i = 0; i < paths.length; i++) {
+      uint256 gas = gasOf(paths[i]);
+      least = gas < least ? gas : least;
+      most = gas > most ? gas : most;
+    }
+    emit log_named_uint("least gas of a valid case", least);
+    emit log_named_uint("most gas of a valid case", most);
+  }
+
+  // --------------------------------------------------------------------------
+  // helpers ------------------------------------------------------------------
+  // --------------------------------------------------------------------------
+
+  // checkChangedBit asserts that the wrapper accepts the case at that path,
+  // which is at the given leaf, and that it rejects its input with one bit
+  // changed, for every bit that it reads.
+  function checkChangedBit(string memory path, uint256 leaf) internal view {
+    VerifyCase memory c = loadCase(path);
+    assertEq(leafIndex(c.signature), leaf, path);
+    bytes memory input = inputOf(c);
+    assertTrue(verifies(input), path);
+
+    uint256 read;
+    for (uint256 bit = 0; bit < 8*input.length; bit++) {
+      bytes1 mask = bytes1(uint8(0x80 >> (bit % 8)));
+      input[bit / 8] ^= mask;
+      if (verifies(input) != unread(bit / 8)) {
+        revert(string.concat(path, " with bit ", vm.toString(bit % 8), " of byte ", vm.toString(bit / 8), " changed"));
+      }
+      input[bit / 8] ^= mask;
+      if (!unread(bit / 8)) {
+        read++;
+      }
+    }
+    assertEq(read, 8*(key_size + message_size + signature_size), "unexpected number of bits");
+  }
+
+  // checkSize calls the wrapper with the first size bytes of an input.
+  function checkSize(bytes memory input, uint256 size, bool accepted) internal view {
+    uint256 length = input.length;
+    assembly ("memory-safe") {
+      mstore(input, size)
+    }
+    bool ret = verifies(input);
+    assembly ("memory-safe") {
+      mstore(input, length)
+    }
+    assertEq(ret, accepted, string.concat("calldata of ", vm.toString(size), " bytes"));
+  }
+
+  // gasOf returns the gas that the wrapper takes for the case at that path,
+  // which it accepts.
+  function gasOf(string memory path) internal view returns (uint256) {
+    assertTrue(verifies(inputOf(loadCase(path))), path);
+    return vm.lastFrameGas().gasTotalUsed;
+  }
+
+  // verifies calls the wrapper with an input and returns whether it accepts
+  // it. The wrapper returns the word 1 or reverts with no data. A revert
+  // leaves most of the gas of the call. A halt, as on a bad jump, takes all
+  // of it and would also read as a rejection, so it fails the test.
+  function verifies(bytes memory input) internal view returns (bool ret) {
+    uint256 word;
+    uint256 size;
+    uint256 used;
+    assembly ("memory-safe") {
+      let before := gas()
+      ret := staticcall(wrapper_gas, leanXmss, add(input, 32), mload(input), 0, 32)
+      used := sub(before, gas())
+      size := returndatasize()
+      word := mload(0)
+    }
+    if (ret) {
+      require(size == 32 && word == 1, "expected the word 1");
+    } else {
+      require(size == 0, "expected no return data");
+      require(used < wrapper_gas / 2, "expected a revert with gas left");
+    }
+  }
+}
+
+// LeanXmssTest tests the wrapper of src/common/leanxmss_test.eas, whose
+// calldata is key ++ message ++ signature. It reads every byte of it.
+contract LeanXmssTest is LeanXmssWrapperTest {
+  function bytecodeDir() internal pure override returns (string memory) {
+    return "leanxmss_test";
+  }
+
+  function inputOf(bytes memory key, bytes memory message, bytes memory signature, bytes1)
+    internal
+    pure
+    override
+    returns (bytes memory)
+  {
+    return bytes.concat(key, message, signature);
+  }
+
+  function unread(uint256) internal pure override returns (bool) {
+    return false;
   }
 }
