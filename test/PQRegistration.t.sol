@@ -501,25 +501,29 @@ abstract contract PQRegistrationTest is Test {
   // is rejected, but for no calldata, which returns the fee. The cases are a
   // request that registers with more bytes after it, two requests in a row,
   // a request of the two-layer scheme, which registered before, and a request
-  // without its last bytes.
+  // of every size from 1 byte to 64 bytes more than it has.
   //
   // The last one is of zeroLastSibling, whose last 16 bytes are zeros. A
   // contract that doesn't check the size reads zeros past the end of the
   // calldata, and accepts that request without its last bytes.
+  //
+  // Each case is sent twice: with a value that covers any fee, and with no
+  // value. With no value and a wrong size, only the check of the size can
+  // reject it, since the fee getter takes a call with no value.
   function testRequestSize() public {
     string memory pop = file();
     bytes memory req = makeRequest(0);
 
     // 256 and 65,536 more bytes, which a comparison of the low bytes of the
     // size takes for the right size.
-    checkRejected(address(this), bytes.concat(req, new bytes(256)), 1 ether, "256 more bytes");
-    checkRejected(address(this), bytes.concat(req, new bytes(65536)), 1 ether, "65,536 more bytes");
-    checkRejected(address(this), bytes.concat(req, req), 1 ether, "two requests");
+    checkWrongSize(bytes.concat(req, new bytes(256)), "256 more bytes");
+    checkWrongSize(bytes.concat(req, new bytes(65536)), "65,536 more bytes");
+    checkWrongSize(bytes.concat(req, req), "two requests");
 
     Entry memory old = entry(pop, ".twoLayer");
     assertEq(old.signature.length, 2404);
     assertEq(old.message, popMessage(old));
-    checkRejected(address(this), requestOf(old), 1 ether, "a request of the two-layer scheme");
+    checkWrongSize(requestOf(old), "a request of the two-layer scheme");
 
     Entry memory e = entry(pop, ".zeroLastSibling");
     req = requestOf(e);
@@ -527,23 +531,37 @@ abstract contract PQRegistrationTest is Test {
       assertEq(req[i], 0, "expected a last sibling of zeros");
     }
     bytes memory input = bytes.concat(req, new bytes(64));
-    for (uint256 size = 1; size <= input.length; size++) {
+    uint256 length = input.length;
+    uint256 sizes;
+    for (uint256 size = 1; size <= length; size++) {
       if (size == req.length) {
         continue;
       }
       assembly ("memory-safe") {
         mstore(input, size)
       }
-      checkRejected(address(this), input, 1 ether, string.concat("calldata of ", vm.toString(size), " bytes"));
+      checkWrongSize(input, string.concat("calldata of ", vm.toString(size), " bytes"));
+      sizes++;
     }
+    assertEq(sizes, req.length + 63, "unexpected number of sizes");
     addRequest(address(this), req, 1);
 
     // The call with no data and no value still returns the fee.
     assertEq(getCurrentFee(), 1, "unexpected fee");
   }
 
+  // checkWrongSize sends calldata that doesn't have the size of a request,
+  // with a value that covers any fee and with no value. The contract rejects
+  // both.
+  function checkWrongSize(bytes memory data, string memory err) internal {
+    assertTrue(data.length != 0 && data.length != inputSize() + proof_size, err);
+    checkRejected(address(this), data, 1 ether, err);
+    checkRejected(address(this), data, 0, err);
+  }
+
   // testFuzzRequestSize checks that calldata of any size other than a
-  // request's is rejected: a request cut short, or with zeros after it.
+  // request's is rejected, with a value and with none: a request cut short,
+  // or with zeros after it.
   function testFuzzRequestSize(uint256 x, uint256 size) public {
     bytes memory req = makeRequest(x);
     size = bound(size, 1, 4*req.length);
@@ -555,6 +573,7 @@ abstract contract PQRegistrationTest is Test {
       mstore(req, size)
     }
     assertTrue(reverts(req, 1), "expected request to fail");
+    assertTrue(reverts(req, 0), "expected calldata with no value to fail");
   }
 
   // testProofChecks sends requests that fail at each of the three checks the
@@ -669,7 +688,7 @@ abstract contract PQRegistrationTest is Test {
     vm.cool(addr);
     vm.prank(sysaddr);
     (bool ret, bytes memory out) = addr.call{gas: system_call_gas_limit}("");
-    emit log_named_uint("system call gas, full block", vm.lastCallGas().gasTotalUsed);
+    emit log_named_uint("system call gas, full block", vm.lastFrameGas().gasTotalUsed);
     assertEq(ret, true);
     checkRecords(out, 0, maxPerBlock());
     assertStorage(queue_head_slot, maxPerBlock(), "unexpected head");
@@ -752,6 +771,58 @@ abstract contract PQRegistrationTest is Test {
       systemCall();
       excess = excess > targetPerBlock() ? excess - targetPerBlock() : 0;
       checkExcess(excess);
+    }
+  }
+
+  // testFeeAroundTarget checks the fee getter for each request count from 2
+  // below the target to 20 above it, with each excess from 0 to 40. The
+  // requests of a block above the target add to the excess. The fee doesn't
+  // change with every excess: it is 1 up to an excess of 12 and 2 at 13. So a
+  // count that is off by a few only shows with some excesses, and the other
+  // tests of the fee start from a zero excess.
+  function testFeeAroundTarget() public {
+    uint256 target = targetPerBlock();
+    uint256[] memory fees = new uint256[](61);
+    for (uint256 total = 0; total < fees.length; total++) {
+      fees[total] = computeFee(total);
+    }
+    assertEq(fees[12], 1);
+    assertEq(fees[13], 2);
+
+    for (uint256 count = target - 2; count <= target + 20; count++) {
+      for (uint256 excess = 0; excess <= 40; excess++) {
+        vm.store(addr, bytes32(excess_slot), bytes32(excess));
+        vm.store(addr, bytes32(count_slot), bytes32(count));
+        uint256 total = count > target ? excess + count - target : excess;
+        if (getCurrentFee() != fees[total]) {
+          revert(string.concat("unexpected fee with an excess of ", vm.toString(excess), " and a count of ", vm.toString(count)));
+        }
+      }
+    }
+  }
+
+  // testExcessUpdate checks the excess that the system call stores, for an
+  // excess and a request count that are each 0, 1, half the target, the
+  // target minus 1, the target, the target plus 1 and twice the target. The
+  // new excess is their sum minus the target, or zero when the sum isn't
+  // above the target. Some of the pairs are each at the target or below it
+  // with a sum above it.
+  function testExcessUpdate() public {
+    uint256 target = targetPerBlock();
+    uint256[7] memory values = [0, 1, target / 2, target - 1, target, target + 1, 2 * target];
+    for (uint256 i = 0; i < values.length; i++) {
+      for (uint256 j = 0; j < values.length; j++) {
+        uint256 excess = values[i];
+        uint256 count = values[j];
+        vm.store(addr, bytes32(excess_slot), bytes32(excess));
+        vm.store(addr, bytes32(count_slot), bytes32(count));
+        assertEq(systemCall().length, 0);
+        uint256 expected = excess + count > target ? excess + count - target : 0;
+        if (load(excess_slot) != expected) {
+          revert(string.concat("unexpected excess after an excess of ", vm.toString(excess), " and a count of ", vm.toString(count)));
+        }
+        assertStorage(count_slot, 0, "expected request count reset");
+      }
     }
   }
 
@@ -891,6 +962,38 @@ abstract contract PQRegistrationTest is Test {
     assertStorage(queue_tail_slot, tail+1, "unexpected tail");
     assertQueued(tail, from, req);
     assertEq(addr.balance, value, "the contract keeps the value");
+  }
+
+  // testQueueAroundMaximum runs the system call on queues of each length from
+  // the maximum per block minus 1 to the maximum plus 8. It returns the
+  // records of every item, or of the maximum when the queue has more, and
+  // then moves the head by as many. The first slot of an item has its index,
+  // which is the address of its record.
+  function testQueueAroundMaximum() public {
+    uint256 max = maxPerBlock();
+    uint256 head = 3;
+    for (uint256 i = 0; i < max + 8; i++) {
+      vm.store(addr, bytes32(queue_storage_offset + (head + i)*slotsPerItem()), bytes32(0x1000 + head + i));
+    }
+
+    for (uint256 len = max - 1; len <= max + 8; len++) {
+      vm.store(addr, bytes32(queue_head_slot), bytes32(head));
+      vm.store(addr, bytes32(queue_tail_slot), bytes32(head + len));
+      bytes memory out = systemCall();
+
+      uint256 n = min(len, max);
+      string memory err = string.concat("a queue of ", vm.toString(len), " items");
+      assertEq(out.length, n*recordSize(), err);
+      assertEq(address(bytes20(slice(out, 0, 20))), address(uint160(0x1000 + head)), err);
+      assertEq(address(bytes20(slice(out, (n - 1)*recordSize(), 20))), address(uint160(0x1000 + head + n - 1)), err);
+      if (n == len) {
+        assertStorage(queue_head_slot, 0, err);
+        assertStorage(queue_tail_slot, 0, err);
+      } else {
+        assertStorage(queue_head_slot, head + n, err);
+        assertStorage(queue_tail_slot, head + len, err);
+      }
+    }
   }
 
   // testFuzzSystemCall runs the system call from any queue head, length and
