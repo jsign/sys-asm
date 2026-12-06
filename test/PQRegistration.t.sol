@@ -665,8 +665,10 @@ abstract contract PQRegistrationTest is Test {
     assertStorage(queue_tail_slot, count, "unexpected tail");
     assertEq(addr.balance, count * pre_fork_fee, "the contract keeps the fees");
 
-    // The fee getter rejects value before the fork too.
+    // The fee getter rejects value before the fork too, the fixed fee as any
+    // other.
     assertTrue(reverts("", 1), "fee getter must reject callvalue");
+    assertTrue(reverts("", pre_fork_fee), "fee getter must reject callvalue");
   }
 
   // testFirstSystemCall queues more requests than a block takes with no system
@@ -718,9 +720,14 @@ abstract contract PQRegistrationTest is Test {
   // --------------------------------------------------------------------------
 
   // testFeeGetterRejectsValue verifies the empty-calldata fee getter reverts
-  // when value is attached, preventing accidentally lost funds.
+  // when value is attached, preventing accidentally lost funds. That is for
+  // any value, so it sends more than one: a getter that only rejected 1 wei
+  // would keep the rest.
   function testFeeGetterRejectsValue() public {
-    assertTrue(reverts("", 1), "fee getter must reject callvalue");
+    uint256[4] memory values = [uint256(1), 2, pre_fork_fee, 1 ether];
+    for (uint256 i = 0; i < values.length; i++) {
+      assertTrue(reverts("", values[i]), "fee getter must reject callvalue");
+    }
   }
 
   // testFeePerTx checks how fees are computed within a single block. The
@@ -851,6 +858,55 @@ abstract contract PQRegistrationTest is Test {
       addRequest(sender(i), makeRequest(i), pre_fork_fee);
     }
     disableAndEnable(count);
+  }
+
+  // testSystemCallInputs checks that a system call with any input disables
+  // the queue, and still returns the records. The contract only looks at the
+  // size of the input, so the inputs here are the ones a check of its content
+  // or of one size would take otherwise: a zero byte, two bytes, a zero word,
+  // and zeros and a request of the size of a request.
+  function testSystemCallInputs() public {
+    bytes memory req = makeRequest(0);
+    bytes[5] memory inputs = [bytes(hex"00"), hex"0000", new bytes(32), new bytes(req.length), req];
+    for (uint256 i = 0; i < inputs.length; i++) {
+      addRequest(sender(i), makeRequest(i), 1);
+
+      vm.prank(sysaddr);
+      (bool ret, bytes memory data) = addr.call{gas: system_call_gas_limit}(inputs[i]);
+      assertEq(ret, true, "system call failed");
+      assertEq(data, makeRecord(sender(i), makeRequest(i)), "unexpected record");
+      assertStorage(excess_slot, inhibitor, "expected inhibitor in excess storage slot");
+      assertStorage(count_slot, 0, "expected request count reset");
+      checkRejected(address(this), makeRequest(1), 1 ether);
+
+      // Enable the queue again for the next input.
+      assertEq(systemCall().length, 0, "expected an empty queue");
+      checkExcess(0);
+    }
+  }
+
+  // testCallersNextToSystemAddress checks that the two addresses next to the
+  // system address are users like any other: the last address, which is the
+  // one after it, and the one before it. An empty call from them returns the
+  // fee and leaves the queue as it is, a call with one byte is a request of
+  // the wrong size, and a request from them is queued under their address.
+  function testCallersNextToSystemAddress() public {
+    address[2] memory callers = [address(type(uint160).max), address(uint160(sysaddr) - 1)];
+    addRequest(address(this), makeRequest(0), 1);
+    for (uint256 i = 0; i < callers.length; i++) {
+      uint256 fee = getCurrentFee();
+      vm.prank(callers[i]);
+      (bool ret, bytes memory data) = addr.call{gas: request_gas}("");
+      assertEq(ret, true, "expected the fee getter to succeed");
+      assertEq(data, abi.encode(fee), "expected the fee");
+      assertStorage(count_slot, 1 + i, "expected the request count as it was");
+      assertStorage(queue_tail_slot, 1 + i, "expected the tail as it was");
+
+      checkRejected(callers[i], hex"01", 0, "expected a call with one byte to fail");
+      assertStorage(excess_slot, 0, "expected the excess as it was");
+
+      addRequest(callers[i], makeRequest(1 + i), fee);
+    }
   }
 
   // disableAndEnable disables the queue, which holds the given count of
@@ -1051,8 +1107,15 @@ abstract contract PQRegistrationTest is Test {
       mstore(expected, size)
     }
 
+    // An input is from 1 to 64 bytes, all zeros but for the last one: only
+    // its size counts.
+    bytes memory input;
+    if (withInput) {
+      input = new bytes(1 + uint256(seed) % 64);
+      input[input.length - 1] = seed[1];
+    }
     vm.prank(sysaddr);
-    (bool ret, bytes memory out) = addr.call{gas: system_call_gas_limit}(withInput ? bytes(hex"01") : bytes(""));
+    (bool ret, bytes memory out) = addr.call{gas: system_call_gas_limit}(input);
     assertEq(ret, true, "system call failed");
     assertEq(keccak256(out), keccak256(expected), "unexpected records");
 
