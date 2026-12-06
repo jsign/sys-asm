@@ -552,3 +552,308 @@ contract LeanXmssTest is LeanXmssWrapperTest {
     return false;
   }
 }
+
+// LeanXmssOffsetsTest tests a wrapper that runs the verifier as a
+// registration contract does (src/common/leanxmss_offsets_test.eas): with the
+// key and the signature at the calldata offsets of a request, and in memory
+// full of 0xff bytes. Its calldata is
+//
+//   message (32) ++ 16 bytes ++ key (32) ++ filler ++ signature (1556)
+//
+// and it doesn't read the 16 bytes or the filler. The wrapper also checks that
+// the verifier writes no memory past LeanXmssMemoryEnd, and reverts with data
+// if it does, which fails these tests.
+abstract contract LeanXmssOffsetsTest is LeanXmssWrapperTest {
+  // fillerSize returns the number of bytes between the key and the signature.
+  function fillerSize() internal pure virtual returns (uint256);
+
+  function inputOf(bytes memory key, bytes memory message, bytes memory signature, bytes1 filler)
+    internal
+    pure
+    override
+    returns (bytes memory)
+  {
+    return bytes.concat(message, filled(16, filler), key, filled(fillerSize(), filler), signature);
+  }
+
+  function unread(uint256 offset) internal pure override returns (bool) {
+    return (offset >= 32 && offset < 48) || (offset >= 80 && offset < 80 + fillerSize());
+  }
+
+  // filled returns size bytes of the given value.
+  function filled(uint256 size, bytes1 value) internal pure returns (bytes memory out) {
+    out = new bytes(size);
+    for (uint256 i = 0; i < size; i++) {
+      out[i] = value;
+    }
+  }
+}
+
+// LeanXmssBuilderOffsetsTest tests the wrapper with the offsets of the builder
+// contract, where the signature follows the key.
+contract LeanXmssBuilderOffsetsTest is LeanXmssOffsetsTest {
+  function bytecodeDir() internal pure override returns (string memory) {
+    return "leanxmss_builder_test";
+  }
+
+  function fillerSize() internal pure override returns (uint256) {
+    return 0;
+  }
+}
+
+// LeanXmssValidatorOffsetsTest tests the wrapper with the offsets of the
+// validator contract, where 32 bytes of pq_data are between the key and the
+// signature.
+contract LeanXmssValidatorOffsetsTest is LeanXmssOffsetsTest {
+  function bytecodeDir() internal pure override returns (string memory) {
+    return "leanxmss_validator_test";
+  }
+
+  function fillerSize() internal pure override returns (uint256) {
+    return 32;
+  }
+}
+
+// LeanXmssCodewordTest tests the codeword check of the verifier by itself,
+// through the wrapper of src/common/leanxmss_codeword_test.eas. The wrapper
+// takes the 32 bytes of a hash. It returns the word 1 when the digest, which
+// is the first 16 bytes, is a codeword, and reverts with no data otherwise.
+//
+// A digest has 64 digits of two bits, and it is a codeword when they sum to
+// 133. Digit i is bits 2i and 2i+1 of the digest as a little-endian number. A
+// digest is a codeword about once in 140,000, so signatures reach few of the
+// digests that the check takes, and none with a sum far from 133. These tests
+// build the digest from its digits.
+contract LeanXmssCodewordTest is LeanXmssVectors {
+  uint256 constant target_sum = 133;
+
+  function setUp() public {
+    vm.etch(leanXmss, vm.parseBytes(vm.readFile("bytecode/leanxmss_codeword_test/main.hex")));
+  }
+
+  // testEverySum checks digests of every sum from 0 to 192, in eight shapes
+  // each. The sum is put on the digits in one of the four orders of placeOf,
+  // either three at a time, so most digits are 3 or 0, or one at a time
+  // around the digits, so they are close to each other. A check that leaves a
+  // bit of the sum out, or that compares part of it, takes a sum other than
+  // 133 for a codeword, and no signature has a sum like 5 or 165.
+  function testEverySum() public view {
+    for (uint256 sum = 0; sum <= 192; sum++) {
+      for (uint256 order = 0; order < 4; order++) {
+        uint8[64] memory packed;
+        uint8[64] memory spread;
+        for (uint256 k = 0; k < sum; k++) {
+          packed[placeOf(order, k / 3)]++;
+          spread[placeOf(order, k % 64)]++;
+        }
+        check(packed);
+        check(spread);
+      }
+    }
+  }
+
+  // testEachDigitAtEachValue puts each of the 64 digits at each of its four
+  // values in a digest that sums to 133, and then moves that digit by one,
+  // which gives 132 and 134. So every bit of the digest counts for what it is
+  // worth. A digit alone in a digest of zeros sums to 3 at most, and says
+  // nothing about a digit that the check leaves out.
+  function testEachDigitAtEachValue() public view {
+    for (uint256 i = 0; i < 64; i++) {
+      for (uint8 value = 0; value < 4; value++) {
+        // The other digits get what is left, three at a time, from the one
+        // after i.
+        uint8[64] memory digits;
+        digits[i] = value;
+        uint256 left = target_sum - value;
+        for (uint256 k = 1; left > 0; k++) {
+          uint8 take = left >= 3 ? 3 : uint8(left);
+          digits[(i + k) % 64] = take;
+          left -= take;
+        }
+        assertTrue(check(digits), "expected a codeword");
+        if (value < 3) {
+          digits[i] = value + 1;
+          assertFalse(check(digits), "expected a sum of 134");
+        }
+        if (value > 0) {
+          digits[i] = value - 1;
+          assertFalse(check(digits), "expected a sum of 132");
+        }
+      }
+    }
+  }
+
+  // testEqualDigits checks the four digests with all their digits equal,
+  // which sum to 0, 64, 128 and 192.
+  function testEqualDigits() public view {
+    for (uint8 value = 0; value < 4; value++) {
+      uint8[64] memory digits;
+      for (uint256 i = 0; i < 64; i++) {
+        digits[i] = value;
+      }
+      assertFalse(check(digits), "expected no codeword");
+    }
+  }
+
+  // testFuzzDigest checks any hash. Then it moves digits of it by one until
+  // they sum to 133, from a place that the seed gives, and checks that
+  // codeword.
+  function testFuzzDigest(bytes32 hash, uint256 seed) public view {
+    uint8[64] memory digits = digitsOf(bytes16(hash));
+    uint256 sum = sumOf(digits);
+    assertEq(isCodeword(hash), sum == target_sum, "unexpected result for a hash");
+
+    for (uint256 i = seed % 64; sum != target_sum; i = (i + 1) % 64) {
+      if (sum < target_sum && digits[i] < 3) {
+        digits[i]++;
+        sum++;
+      } else if (sum > target_sum && digits[i] > 0) {
+        digits[i]--;
+        sum--;
+      }
+    }
+    assertTrue(check(digits), "expected a codeword");
+  }
+
+  // testInputSize checks that the wrapper takes 32 bytes and no other size.
+  // The hash is a codeword followed by zeros.
+  function testInputSize() public view {
+    uint8[64] memory digits;
+    for (uint256 k = 0; k < target_sum; k++) {
+      digits[k / 3]++;
+    }
+    bytes memory input = bytes.concat(digestOf(digits), new bytes(48));
+    for (uint256 size = 0; size <= 64; size++) {
+      assembly ("memory-safe") {
+        mstore(input, size)
+      }
+      uint256 before = gasleft();
+      (bool ret, bytes memory data) = leanXmss.staticcall{gas: wrapper_gas}(input);
+      assertLt(before - gasleft(), wrapper_gas / 2, "expected gas left");
+      assertEq(ret, size == 32, "unexpected result for a size");
+      assertEq(data.length, ret ? 32 : 0, "unexpected return data");
+    }
+  }
+
+  // testDigestsOfCases computes the digest of every case with fields of the
+  // right sizes, and checks that it is a codeword unless cases.json says that
+  // the case fails the codeword check. The digest is the hash of
+  //
+  //   parameter (16) ++ leaf index (4) ++ 0 (3) ++ 12 (1) ++ 0 (8) ++ message (32) ++ randomizer (16)
+  //
+  // where the parameter is the second half of the key, and the leaf index and
+  // the randomizer are the first 20 bytes of the signature.
+  function testDigestsOfCases() public view {
+    string memory list = vm.readFile(string.concat(vectors_dir, "cases.json"));
+    string[] memory paths = strings(list, ".cases[*].path");
+    string[][] memory fails = abi.decode(vm.parseJson(list, ".cases[*].fails"), (string[][]));
+
+    uint256 codewords;
+    uint256 others;
+    for (uint256 i = 0; i < paths.length; i++) {
+      VerifyCase memory c = loadCase(paths[i]);
+      if (!rightSize(c)) {
+        continue;
+      }
+      bool codeword = true;
+      for (uint256 k = 0; k < fails[i].length; k++) {
+        if (eq(fails[i][k], "codeword")) {
+          codeword = false;
+        }
+      }
+      bytes32 hash = keccak256(
+        bytes.concat(slice(c.key, 16, 16), slice(c.signature, 0, 4), bytes3(0), bytes1(uint8(12)), bytes8(0), c.message, slice(c.signature, 4, 16))
+      );
+      assertEq(isCodeword(hash), codeword, paths[i]);
+      // Every case that verifies has a codeword.
+      if (c.output == Output.True) {
+        assertTrue(codeword, paths[i]);
+      }
+      if (codeword) {
+        codewords++;
+      } else {
+        others++;
+      }
+    }
+    // Most of the rejected cases have a codeword too, and fail at the root.
+    assertEq(codewords, 554, "unexpected number of codewords");
+    assertEq(others, 175, "unexpected number of digests that aren't codewords");
+  }
+
+  // --------------------------------------------------------------------------
+  // helpers ------------------------------------------------------------------
+  // --------------------------------------------------------------------------
+
+  // check calls the wrapper with the digest of those digits, which must be a
+  // codeword when they sum to 133 and only then. The wrapper drops the second
+  // half of the hash, so it gets the digest followed by zeros, by 0xff bytes
+  // and by other bytes.
+  function check(uint8[64] memory digits) internal view returns (bool codeword) {
+    bytes16 digest = digestOf(digits);
+    uint8[64] memory read = digitsOf(digest);
+    for (uint256 i = 0; i < 64; i++) {
+      assertEq(read[i], digits[i], "unexpected digit");
+    }
+
+    codeword = sumOf(digits) == target_sum;
+    assertEq(isCodeword(bytes32(digest)), codeword, vm.toString(digest));
+    assertEq(isCodeword(bytes32(digest) | bytes32(uint256(type(uint128).max))), codeword, vm.toString(digest));
+    assertEq(isCodeword(bytes32(digest) | (keccak256(abi.encode(digest)) >> 128)), codeword, vm.toString(digest));
+  }
+
+  // isCodeword calls the wrapper with a hash and returns whether it takes its
+  // digest for a codeword. The wrapper returns the word 1, or reverts with no
+  // data and with gas left.
+  function isCodeword(bytes32 hash) internal view returns (bool ret) {
+    bytes memory data;
+    uint256 before = gasleft();
+    (ret, data) = leanXmss.staticcall{gas: wrapper_gas}(abi.encode(hash));
+    uint256 used = before - gasleft();
+    if (ret) {
+      assertEq(data, abi.encode(uint256(1)), "expected the word 1");
+    } else {
+      assertEq(data.length, 0, "expected no return data");
+      assertLt(used, wrapper_gas / 2, "expected a revert with gas left");
+    }
+  }
+
+  // digestOf returns the digest with those 64 digits.
+  function digestOf(uint8[64] memory digits) internal pure returns (bytes16) {
+    bytes memory digest = new bytes(16);
+    for (uint256 i = 0; i < 64; i++) {
+      digest[i / 4] |= bytes1(digits[i] << uint8(2 * (i % 4)));
+    }
+    return bytes16(digest);
+  }
+
+  // digitsOf returns the 64 digits of a digest, read as the spec does: digit
+  // i is the digest as a little-endian number, divided by 4^i, modulo 4.
+  function digitsOf(bytes16 digest) internal pure returns (uint8[64] memory digits) {
+    uint256 number;
+    for (uint256 i = 0; i < 16; i++) {
+      number |= uint256(uint8(digest[i])) << (8 * i);
+    }
+    for (uint256 i = 0; i < 64; i++) {
+      digits[i] = uint8((number / 4 ** i) % 4);
+    }
+  }
+
+  function sumOf(uint8[64] memory digits) internal pure returns (uint256 sum) {
+    for (uint256 i = 0; i < 64; i++) {
+      sum += digits[i];
+    }
+  }
+
+  // placeOf returns the digit that step k of a walk over the 64 digits is
+  // at, in one of four orders: from the first digit, from the last one, and
+  // two that jump.
+  function placeOf(uint256 order, uint256 k) internal pure returns (uint256) {
+    if (order == 0) {
+      return k;
+    }
+    if (order == 1) {
+      return 63 - k;
+    }
+    return order == 2 ? (37 * k + 11) % 64 : (5 * k) % 64;
+  }
+}
