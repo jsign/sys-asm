@@ -21,6 +21,13 @@ src=$(cd "$1" && pwd)/$vectors
 root=$(cd "$(dirname "$0")/.." && pwd)
 dest="$root/test/vectors/leanxmss"
 
+# The list is looked for before the copy is removed, so a path that isn't a
+# checkout with vectors leaves the copy as it is.
+if [ ! -f "$src/SHA256SUMS" ]; then
+  echo "no $vectors/SHA256SUMS in $1"
+  exit 1
+fi
+
 # The copy is replaced, so a file that was removed there doesn't stay here. A
 # file that the list doesn't have isn't copied, and a line of the list with no
 # file stops the script.
