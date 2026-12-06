@@ -385,18 +385,6 @@ abstract contract LeanXmssWrapperTest is LeanXmssVectors {
     assertEq(accepted, valid_count, "unexpected number of accepted cases");
   }
 
-  // testUnreadBytes runs every case with the bytes that the wrapper doesn't
-  // read at 0xff, and at a value that changes with the case. The answers are
-  // the same.
-  function testUnreadBytes() public view {
-    string[] memory paths = casePaths();
-    for (uint256 i = 0; i < paths.length; i++) {
-      VerifyCase memory c = loadCase(paths[i]);
-      assertEq(verifies(inputOf(c.key, c.message, c.signature, 0xff)), c.output == Output.True, c.path);
-      assertEq(verifies(inputOf(c.key, c.message, c.signature, bytes1(uint8(0x5a + i)))), c.output == Output.True, c.path);
-    }
-  }
-
   // The three tests below check that a valid input with one bit changed is
   // rejected, for every bit of the key, the message and the signature:
   //
@@ -581,6 +569,18 @@ abstract contract LeanXmssOffsetsTest is LeanXmssWrapperTest {
     return (offset >= 32 && offset < 48) || (offset >= 80 && offset < 80 + fillerSize());
   }
 
+  // testUnreadBytes runs every case with the bytes that the wrapper doesn't
+  // read at 0xff, and at a value that changes with the case. The answers are
+  // the same.
+  function testUnreadBytes() public view {
+    string[] memory paths = casePaths();
+    for (uint256 i = 0; i < paths.length; i++) {
+      VerifyCase memory c = loadCase(paths[i]);
+      assertEq(verifies(inputOf(c.key, c.message, c.signature, 0xff)), c.output == Output.True, c.path);
+      assertEq(verifies(inputOf(c.key, c.message, c.signature, bytes1(uint8(0x5a + i)))), c.output == Output.True, c.path);
+    }
+  }
+
   // filled returns size bytes of the given value.
   function filled(uint256 size, bytes1 value) internal pure returns (bytes memory out) {
     out = new bytes(size);
@@ -717,22 +717,36 @@ contract LeanXmssCodewordTest is LeanXmssVectors {
   }
 
   // testInputSize checks that the wrapper takes 32 bytes and no other size.
-  // The hash is a codeword followed by zeros.
+  // The hash is a codeword followed by zeros. The sizes go from no calldata
+  // to 64 bytes, and then 32 plus 256 and plus 65,536, which a comparison of
+  // the low bytes of the size takes for the right one.
   function testInputSize() public view {
     uint8[64] memory digits;
     for (uint256 k = 0; k < target_sum; k++) {
       digits[k / 3]++;
     }
-    bytes memory input = bytes.concat(digestOf(digits), new bytes(48));
+    bytes memory input = bytes.concat(digestOf(digits), new bytes(16 + 65536));
     for (uint256 size = 0; size <= 64; size++) {
-      assembly ("memory-safe") {
-        mstore(input, size)
-      }
-      uint256 before = gasleft();
-      (bool ret, bytes memory data) = leanXmss.staticcall{gas: wrapper_gas}(input);
-      assertLt(before - gasleft(), wrapper_gas / 2, "expected gas left");
-      assertEq(ret, size == 32, "unexpected result for a size");
-      assertEq(data.length, ret ? 32 : 0, "unexpected return data");
+      checkSize(input, size);
+    }
+    checkSize(input, 32 + 256);
+    checkSize(input, 32 + 65536);
+  }
+
+  // checkSize sends the first size bytes of the input to the wrapper, which
+  // has to return the word 1 for 32 bytes and revert with no data otherwise.
+  function checkSize(bytes memory input, uint256 size) internal view {
+    uint256 length = input.length;
+    assembly ("memory-safe") {
+      mstore(input, size)
+    }
+    uint256 before = gasleft();
+    (bool ret, bytes memory data) = leanXmss.staticcall{gas: wrapper_gas}(input);
+    assertLt(before - gasleft(), wrapper_gas / 2, "expected gas left");
+    assertEq(ret, size == 32, "unexpected result for a size");
+    assertEq(data, ret ? abi.encode(uint256(1)) : bytes(""), "unexpected return data");
+    assembly ("memory-safe") {
+      mstore(input, length)
     }
   }
 
