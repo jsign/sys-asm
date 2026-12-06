@@ -90,7 +90,7 @@ $ evm run --codefile bytecode/leanxmss_test/main.hex --inputfile input.hex
 ```
 
 The tests replay the vectors of [leanxmss-evm-verifier][lxev], copied to
-`test/vectors/leanxmss/`. They are 754 `verify` cases, of which 232 verify,
+`test/vectors/leanxmss/`. They are 755 `verify` cases, of which 233 verify,
 and `leanxmss_pop.json`, with the proofs of possession and the other requests
 that the contract tests send. The `README.md` of the copy says what each file
 is. To update the copy from a checkout of that repository, run:

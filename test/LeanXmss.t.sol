@@ -46,8 +46,8 @@ struct Family {
 
 // LeanXmssVectors reads the vectors.
 abstract contract LeanXmssVectors is Test {
-  uint256 constant case_count = 754;
-  uint256 constant valid_count = 232;
+  uint256 constant case_count = 755;
+  uint256 constant valid_count = 233;
 
   // casePaths returns the directory of every case, from cases.json, which is
   // the list of them.
@@ -125,7 +125,7 @@ contract LeanXmssVectorsTest is LeanXmssVectors {
   // cases.json. The first three are leanVM's 12 cases, and the others are the
   // suites of leanxmss-evm-verifier.
   function families() internal pure returns (Family[] memory f) {
-    f = new Family[](52);
+    f = new Family[](53);
     uint256 n;
     f[n++] = Family("leanvm", "valid", 1);
     f[n++] = Family("leanvm", "changed_byte", 9);
@@ -141,6 +141,7 @@ contract LeanXmssVectorsTest is LeanXmssVectors {
     f[n++] = Family("valid", "top_split", 2);
     f[n++] = Family("valid", "unusual_bytes", 11);
     f[n++] = Family("valid", "zero_in_root", 2);
+    f[n++] = Family("valid", "digest_byte", 1);
     f[n++] = Family("valid", "from_starts", 3);
     f[n++] = Family("valid", "refilled", 3);
     f[n++] = Family("leaf_index", "changed_bit", 96);
@@ -236,7 +237,7 @@ contract LeanXmssVectorsTest is LeanXmssVectors {
   }
 
   // testOutputsAndLeaves checks cases.json against the file of each case: the
-  // output, and the leaf index of the signature. 232 cases verify.
+  // output, and the leaf index of the signature. 233 cases verify.
   function testOutputsAndLeaves() public view {
     string memory list = vm.readFile(string.concat(vectors_dir, "cases.json"));
     string[] memory paths = strings(list, ".cases[*].path");
@@ -357,7 +358,7 @@ abstract contract LeanXmssWrapperTest is LeanXmssVectors {
   // tests --------------------------------------------------------------------
   // --------------------------------------------------------------------------
 
-  // testCases runs every case of the vectors. The wrapper accepts the 232
+  // testCases runs every case of the vectors. The wrapper accepts the 233
   // that verify and rejects the others, of which 25 have a field of the wrong
   // size. The vectors have valid cases at leaves that take each side at each
   // level of the path, and with each of the 64 chains at each of the 4
@@ -776,7 +777,7 @@ contract LeanXmssCodewordTest is LeanXmssVectors {
       }
     }
     // Most of the rejected cases have a codeword too, and fail at the root.
-    assertEq(codewords, 554, "unexpected number of codewords");
+    assertEq(codewords, 555, "unexpected number of codewords");
     assertEq(others, 175, "unexpected number of digests that aren't codewords");
   }
 
