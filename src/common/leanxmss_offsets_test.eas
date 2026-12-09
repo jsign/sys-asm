@@ -2,13 +2,12 @@
 ;;; contract does: with the key at calldata offset 48, the signature at
 ;;; SIGNATURE_OFFSET, and memory that isn't zero. It takes
 ;;;
-;;;     message (32) ++ 16 bytes ++ key (32) ++ filler ++ signature (1556)
+;;;     message (36) ++ 12 bytes ++ key (36) ++ filler ++ signature (1894)
 ;;;
-;;; from calldata, where the filler is SIGNATURE_OFFSET - 80 bytes. It returns
+;;; from calldata, where the filler is SIGNATURE_OFFSET - 84 bytes. It returns
 ;;; 1 to the caller when the signature verifies and reverts otherwise. It
-;;; doesn't read the 16 bytes or the filler. In a request those are the end of
-;;; the public key that is registered, and for validators the second half of
-;;; pq_data.
+;;; doesn't read the 12 bytes or the filler. In a request those are the end of
+;;; the public key that is registered, and for validators the rest of pq_data.
 ;;;
 ;;; A contract runs the verifier after %ProofMessage wrote memory. So the
 ;;; wrapper first fills memory with 0xff bytes, a word at a time, from 0 to
@@ -23,7 +22,7 @@
 
 #define MESSAGE_OFFSET = 0
 #define KEY_OFFSET = 48
-#define INPUT_SIZE = SIGNATURE_OFFSET + 1556
+#define INPUT_SIZE = SIGNATURE_OFFSET + 1894
 
 #define fill_end = (LeanXmssMemoryEnd + 31) / 32 * 32
 #define guard_bits = 8 * (fill_end - LeanXmssMemoryEnd) ; of the last word of the fill
@@ -49,7 +48,11 @@ fill:                      ; [ptr]
     pop                    ; []
 
     push MESSAGE_OFFSET    ; [ost]
-    calldataload           ; [message]
+    calldataload           ; [msg_hi]
+    push MESSAGE_OFFSET + 32 ; [ost+32, msg_hi]
+    calldataload           ; [word, msg_hi]
+    push 224               ; [224, word, msg_hi]
+    shr                    ; [msg_lo, msg_hi]
     %LeanXmssVerify(KEY_OFFSET, SIGNATURE_OFFSET, @rejected) ; []
     %checkMemory(@overrun) ; []
 

@@ -12,8 +12,8 @@ uint256 constant pre_fork = type(uint256).max - 1;
 uint256 constant pre_fork_fee = 0.0005 ether;
 
 uint256 constant pubkey_size = 48;
-uint256 constant signed_size = 80; // pubkey ++ xmss_pubkey
-uint256 constant proof_size = 1556;
+uint256 constant signed_size = 84; // pubkey (48) ++ xmss_pubkey (36)
+uint256 constant proof_size = 1894;
 uint256 constant system_call_gas_limit = 30_000_000;
 
 // The gas a request gets when a test checks how much of it is left. A call
@@ -22,6 +22,7 @@ uint256 constant request_gas = 30_000_000;
 
 string constant pop_file = "test/vectors/leanxmss/leanxmss_pop.json";
 bytes32 constant pop_domain = keccak256("leanXMSS registration proof of possession v1");
+bytes28 constant xmss_frame = hex"001a6c65616e584d53533a6e31383a6833323a773476373254313437";
 
 // The addresses the tests put two wrappers at: the one of the leanXMSS
 // verifier, and the one of its codeword check. The contracts don't call them.
@@ -32,12 +33,12 @@ address constant codewordCheck = 0x000000000000000000000000000000000000EEEe;
 // Entry is a request of the vectors file, with what the file says about it.
 struct Entry {
   bytes blsPubkey;
-  bytes32 xmssPubkey;
+  bytes xmssPubkey;
   // The 32 bytes that a validator's request has after the keys. The proof
   // doesn't sign them.
   bytes pqData;
-  // The message that the signature was made for.
-  bytes32 message;
+  // The 36-byte message that the signature was made for.
+  bytes message;
   uint256 leafIndex;
   bytes signature;
   // Whether the signature verifies for the message, under xmssPubkey.
@@ -155,10 +156,10 @@ abstract contract PQRegistrationTest is Test {
     assertStorage(count_slot, 1, "unexpected request count");
     assertEq(addr.balance, fee, "the contract keeps the fee");
 
-    // Nothing is written past the request's slots. The first 16 bytes of the
+    // Nothing is written past the request's slots. The first 12 bytes of the
     // proof would otherwise be in the last slot, and the rest after it.
     uint256 last = queue_storage_offset + slotsPerItem() - 1;
-    assertEq(load(last) & type(uint128).max, 0, "proof bytes in the last slot");
+    assertEq(load(last) & type(uint96).max, 0, "proof bytes in the last slot");
     assertStorage(last + 1, 0, "unexpected write past the request");
 
     bytes memory out = systemCall();
@@ -228,7 +229,7 @@ abstract contract PQRegistrationTest is Test {
   // A proof of possession is a leanXMSS signature at leaf 0, by the leanXMSS
   // key of the request, of
   //
-  //   M = keccak256(pop_domain ++ chain_id ++ pubkey ++ xmss_pubkey)
+  //   M = keccak256(pop_domain ++ chain_id ++ pubkey ++ xmss_pubkey) ++ 0x00000000
   //
   // A contract accepts a request when its calldata has the size of a request,
   // the proof is at leaf 0, and the signature verifies for M: its digest is a
@@ -248,14 +249,14 @@ abstract contract PQRegistrationTest is Test {
     checkEveryEntry(true);
   }
 
-  // checkEveryEntry sends the 62 requests of the vectors file. Four of them
+  // checkEveryEntry sends the 64 requests of the vectors file. Four of them
   // register: the three proofs and zeroLastSibling.
   function checkEveryEntry(bool fixedFee) internal {
     string memory pop = file();
     assertEq(abi.decode(vm.parseJson(pop, ".leftOut"), (string[])).length, 0, "expected no entry left out");
 
     string[7] memory lists = ["proofs", "leafPowersOfTwo", "leafSeveralBits", "wrongMessage", "notCodeword", "wrongRoot", "otherChain"];
-    uint8[7] memory sizes = [3, 32, 3, 15, 2, 3, 2];
+    uint8[7] memory sizes = [3, 32, 3, 18, 2, 3, 2];
     uint256 registered;
     for (uint256 l = 0; l < lists.length; l++) {
       assertFalse(vm.keyExistsJson(pop, item(lists[l], sizes[l])), lists[l]);
@@ -264,7 +265,6 @@ abstract contract PQRegistrationTest is Test {
       }
     }
     registered += checkEntry(pop, ".zeroLastSibling", fixedFee) ? 1 : 0;
-    registered += checkEntry(pop, ".twoLayer", fixedFee) ? 1 : 0;
     assertEq(registered, 4, "unexpected number of requests that register");
     assertStorage(queue_tail_slot, 4, "unexpected tail");
   }
@@ -276,7 +276,7 @@ abstract contract PQRegistrationTest is Test {
   function checkEntry(string memory pop, string memory key, bool fixedFee) internal returns (bool) {
     Entry memory e = entry(pop, key);
     assertEq(verifies(e), e.verifies, key);
-    assertEq(e.registers, e.verifies && e.leafIndex == 0 && e.message == popMessage(e), key);
+    assertEq(e.registers, e.verifies && e.leafIndex == 0 && sameBytes(e.message, popMessage(e)), key);
 
     bytes memory req = requestOf(e);
     uint256 fee = fixedFee ? pre_fork_fee : getCurrentFee();
@@ -334,21 +334,22 @@ abstract contract PQRegistrationTest is Test {
   // out, left at zero, in another shape or with another value. The verifier
   // accepts each signature for the message of its entry.
   //
-  // The entry withPqData signs M with the second half of pq_data after the
-  // keys. Only a validator's request has those bytes, so for builders it is
-  // one more signature of another message.
+  // The entry withPqData signs M with the trailing 32 bytes of pq_data after
+  // the keys. Only a validator's request has those bytes, so for builders it
+  // is one more signature of another message.
   function testWrongMessage() public {
     string memory pop = file();
-    string[15] memory names = [
+    string[18] memory names = [
       "noDomain", "noChainId", "noBlsPubkey", "noXmssPubkey", "noParameter", "zeroDomain", "zeroChainId", "swappedKeys",
-      "chainIdEightBytes", "chainIdLittleEndian", "paddedBlsPubkey", "leftPaddedBlsPubkey", "domainNotHashed", "withPqData", "nextChainId"
+      "chainIdEightBytes", "chainIdLittleEndian", "paddedBlsPubkey", "leftPaddedBlsPubkey", "domainNotHashed", "withPqData",
+      "nextChainId", "xmss32Bytes", "leftPaddedMessage", "dirtyMessageTail"
     ];
     for (uint256 i = 0; i < names.length; i++) {
       string memory key = item("wrongMessage", i);
       assertEq(vm.parseJsonString(pop, string.concat(key, ".name")), names[i]);
       Entry memory e = entry(pop, key);
       assertEq(leafIndex(e.signature), 0, names[i]);
-      assertTrue(e.message != popMessage(e), names[i]);
+      assertFalse(sameBytes(e.message, popMessage(e)), names[i]);
       assertTrue(verifies(e), names[i]);
       checkRejected(address(this), requestOf(e), 1 ether, names[i]);
     }
@@ -362,12 +363,12 @@ abstract contract PQRegistrationTest is Test {
   }
 
   // testNotCodeword checks that a request is rejected when the digest of its
-  // proof isn't a codeword. The digits of the two entries sum to 132 and to
-  // 134, where a codeword sums to 133, and their chains reach the root of the
+  // proof isn't a codeword. The digits of the two entries sum to 146 and to
+  // 148, where a codeword sums to 147, and their chains reach the root of the
   // key. So the codeword check is the only one that rejects them.
   function testNotCodeword() public {
     string memory pop = file();
-    string[2] memory names = ["sum132", "sum134"];
+    string[2] memory names = ["sum146", "sum148"];
     for (uint256 i = 0; i < names.length; i++) {
       string memory key = item("notCodeword", i);
       assertEq(vm.parseJsonString(pop, string.concat(key, ".name")), names[i]);
@@ -383,7 +384,7 @@ abstract contract PQRegistrationTest is Test {
   // root that isn't the key's. The digest of each entry is a codeword, for
   // the M of its keys, so the comparison of the root is the only check that
   // rejects it. The root that is reached differs from the key's in its first
-  // 8 bytes only, in its last 8 bytes only, and from a key of zeros.
+  // 9 bytes only, in its last 9 bytes only, and from a key of zeros.
   function testWrongRoot() public {
     string memory pop = file();
     string[3] memory names = ["firstHalf", "lastHalf", "zeroKey"];
@@ -397,7 +398,7 @@ abstract contract PQRegistrationTest is Test {
       assertFalse(verifies(e), names[i]);
       checkRejected(address(this), requestOf(e), 1 ether, names[i]);
     }
-    assertEq(entry(pop, item("wrongRoot", 2)).xmssPubkey, bytes32(0), "expected a key of zeros");
+    assertEq(entry(pop, item("wrongRoot", 2)).xmssPubkey, new bytes(36), "expected a key of zeros");
   }
 
   // testInvalidProof checks that a request is rejected with a part of another
@@ -407,7 +408,7 @@ abstract contract PQRegistrationTest is Test {
     bytes memory other = makeRequest(1);
 
     checkRejected(address(this), splice(req, other, 0, pubkey_size), 1 ether, "the BLS key of another proof");
-    checkRejected(address(this), splice(req, other, pubkey_size, 32), 1 ether, "the leanXMSS key of another proof");
+    checkRejected(address(this), splice(req, other, pubkey_size, 36), 1 ether, "the leanXMSS key of another proof");
     checkRejected(address(this), splice(req, other, inputSize(), proof_size), 1 ether, "the proof of another request");
 
     assertStorage(queue_tail_slot, 0, "expected no requests enqueued");
@@ -449,7 +450,7 @@ abstract contract PQRegistrationTest is Test {
   // between the leanXMSS key and the proof, which only the first has.
   function testRequestOfOtherContract() public {
     Entry memory e = entry(file(), item("proofs", 0));
-    bytes memory other = bytes.concat(e.blsPubkey, e.xmssPubkey, pqDataSize() == 64 ? bytes("") : e.pqData, e.signature);
+    bytes memory other = bytes.concat(e.blsPubkey, e.xmssPubkey, pqDataSize() == 68 ? bytes("") : e.pqData, e.signature);
     assertTrue(other.length != requestOf(e).length);
     checkRejected(address(this), other, 1 ether, "a request of the other contract");
     addRequest(address(this), requestOf(e), 1);
@@ -500,10 +501,9 @@ abstract contract PQRegistrationTest is Test {
   // testRequestSize checks that calldata of any size other than a request's
   // is rejected, but for no calldata, which returns the fee. The cases are a
   // request that registers with more bytes after it, two requests in a row,
-  // a request of the two-layer scheme, which registered before, and a request
-  // of every size from 1 byte to 64 bytes more than it has.
+  // and a request of every size from 1 byte to 64 bytes more than it has.
   //
-  // The last one is of zeroLastSibling, whose last 16 bytes are zeros. A
+  // The last one is of zeroLastSibling, whose last 18 bytes are zeros. A
   // contract that doesn't check the size reads zeros past the end of the
   // calldata, and accepts that request without its last bytes.
   //
@@ -520,14 +520,9 @@ abstract contract PQRegistrationTest is Test {
     checkWrongSize(bytes.concat(req, new bytes(65536)), "65,536 more bytes");
     checkWrongSize(bytes.concat(req, req), "two requests");
 
-    Entry memory old = entry(pop, ".twoLayer");
-    assertEq(old.signature.length, 2404);
-    assertEq(old.message, popMessage(old));
-    checkWrongSize(requestOf(old), "a request of the two-layer scheme");
-
     Entry memory e = entry(pop, ".zeroLastSibling");
     req = requestOf(e);
-    for (uint256 i = req.length - 16; i < req.length; i++) {
+    for (uint256 i = req.length - 18; i < req.length; i++) {
       assertEq(req[i], 0, "expected a last sibling of zeros");
     }
     bytes memory input = bytes.concat(req, new bytes(64));
@@ -582,7 +577,7 @@ abstract contract PQRegistrationTest is Test {
   //
   //  - in byte 3, of the leaf index. The proof is no longer at leaf 0.
   //  - in byte 4, of the randomizer. The digest isn't a codeword.
-  //  - in byte 20, of the first chain value, and in byte 1044, of the first
+  //  - in byte 22, of the first chain value, and in byte 1318, of the first
   //    sibling. The digest is the same codeword, and the path reaches a root
   //    that isn't the key's.
   //
@@ -594,7 +589,7 @@ abstract contract PQRegistrationTest is Test {
   // balance of the contract as it was.
   function testProofChecks() public {
     string memory pop = file();
-    uint16[4] memory offsets = [uint16(3), 4, 20, 1044];
+    uint16[4] memory offsets = [uint16(3), 4, 22, 1318];
     for (uint256 x = 0; x < 3; x++) {
       Entry memory e = entry(pop, item("proofs", x));
       assertTrue(isCodeword(digestOf(e)), "expected a codeword");
@@ -1253,15 +1248,17 @@ abstract contract PQRegistrationTest is Test {
   // entry reads the entry at the given key of the vectors file.
   function entry(string memory pop, string memory key) internal pure returns (Entry memory e) {
     e.blsPubkey = vm.parseJsonBytes(pop, string.concat(key, ".blsPubkey"));
-    e.xmssPubkey = vm.parseJsonBytes32(pop, string.concat(key, ".xmssPubkey"));
+    e.xmssPubkey = vm.parseJsonBytes(pop, string.concat(key, ".xmssPubkey"));
     e.pqData = vm.parseJsonBytes(pop, string.concat(key, ".pqData"));
-    e.message = vm.parseJsonBytes32(pop, string.concat(key, ".message"));
+    e.message = vm.parseJsonBytes(pop, string.concat(key, ".message"));
     e.leafIndex = vm.parseJsonUint(pop, string.concat(key, ".leafIndex"));
     e.signature = vm.parseJsonBytes(pop, string.concat(key, ".signature"));
     e.verifies = vm.parseJsonBool(pop, string.concat(key, ".verifies"));
     e.registers = vm.parseJsonBool(pop, string.concat(key, ".registers"));
     assertEq(e.blsPubkey.length, pubkey_size, key);
+    assertEq(e.xmssPubkey.length, 36, key);
     assertEq(e.pqData.length, 32, key);
+    assertEq(e.message.length, 36, key);
     assertEq(e.leafIndex, leafIndex(e.signature), key);
   }
 
@@ -1269,13 +1266,17 @@ abstract contract PQRegistrationTest is Test {
   // pq_data is the leanXMSS public key. For validators, the 32 bytes of
   // pqData follow it, which the proof doesn't sign.
   function requestOf(Entry memory e) internal pure returns (bytes memory) {
-    return bytes.concat(e.blsPubkey, e.xmssPubkey, pqDataSize() == 64 ? e.pqData : bytes(""), e.signature);
+    return bytes.concat(e.blsPubkey, e.xmssPubkey, pqDataSize() == 68 ? e.pqData : bytes(""), e.signature);
   }
 
-  // popMessage returns M for the two keys of an entry, on the chain the test
-  // runs on.
-  function popMessage(Entry memory e) internal view returns (bytes32) {
-    return keccak256(abi.encodePacked(pop_domain, vm.getChainId(), e.blsPubkey, e.xmssPubkey));
+  // popMessage returns the 36-byte M for the two keys of an entry, on the
+  // chain the test runs on.
+  function popMessage(Entry memory e) internal view returns (bytes memory) {
+    return bytes.concat(keccak256(abi.encodePacked(pop_domain, vm.getChainId(), e.blsPubkey, e.xmssPubkey)), bytes4(0));
+  }
+
+  function sameBytes(bytes memory a, bytes memory b) internal pure returns (bool) {
+    return keccak256(a) == keccak256(b);
   }
 
   // leafIndex returns the leaf index of a signature, which is its first four
@@ -1297,21 +1298,29 @@ abstract contract PQRegistrationTest is Test {
     }
   }
 
-  // digestOf returns the hash whose first 16 bytes are the digest of the
+  // digestOf returns the hash whose first 18 bytes are the digest of the
   // signature of an entry, for the message of the entry. It is the hash of
   //
-  //   parameter (16) ++ leaf index (4) ++ 0 (3) ++ 12 (1) ++ 0 (8) ++ message (32) ++ randomizer (16)
+  //   randomizer (18) ++ parameter (18) ++ root (18) ++ frame (28) ++ message (36) ++ BE_32(e) (4)
   //
-  // where the parameter is the second half of the leanXMSS key, and the leaf
-  // index and the randomizer are the first 20 bytes of the signature.
+  // where root and parameter are the two 18-byte halves of the leanXMSS key,
+  // and the little-endian leaf index and the randomizer are the first 22 bytes
+  // of the signature.
   function digestOf(Entry memory e) internal pure returns (bytes32) {
     return keccak256(
-      bytes.concat(bytes16(e.xmssPubkey << 128), slice(e.signature, 0, 4), bytes3(0), bytes1(uint8(12)), bytes8(0), e.message, slice(e.signature, 4, 16))
+      bytes.concat(
+        slice(e.signature, 4, 18),
+        slice(e.xmssPubkey, 18, 18),
+        slice(e.xmssPubkey, 0, 18),
+        xmss_frame,
+        e.message,
+        bytes4(uint32(leafIndex(e.signature)))
+      )
     );
   }
 
   // isCodeword returns whether the wrapper of the codeword check takes the
-  // first 16 bytes of a hash for a codeword.
+  // first 18 bytes of a hash for a codeword.
   function isCodeword(bytes32 hash) internal view returns (bool ret) {
     (ret,) = codewordCheck.staticcall(abi.encode(hash));
   }
@@ -1439,7 +1448,7 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
   }
 
   function pqDataSize() internal pure override returns (uint256) {
-    return 64;
+    return 68;
   }
 
   function targetPerBlock() internal pure override returns (uint256) {
@@ -1450,8 +1459,8 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
     return 1024;
   }
 
-  // testUnsignedData checks that the proof doesn't sign the second half of
-  // pq_data: a request registers with those bytes at zero, at 0xff and at
+  // testUnsignedData checks that the proof doesn't sign the trailing 32 bytes
+  // of pq_data: a request registers with those bytes at zero, at 0xff and at
   // other values, and the record has the bytes that were sent.
   function testUnsignedData() public {
     bytes32[3] memory values = [bytes32(0), bytes32(type(uint256).max), keccak256("other values")];
@@ -1494,7 +1503,7 @@ contract PQBuilderRegistrationTest is PQRegistrationTest {
   }
 
   function pqDataSize() internal pure override returns (uint256) {
-    return 32;
+    return 36;
   }
 
   function targetPerBlock() internal pure override returns (uint256) {

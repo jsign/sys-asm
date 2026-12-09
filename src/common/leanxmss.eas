@@ -1,35 +1,40 @@
 ;;; leanXMSS signature verification, for the proof of possession of EIP-8483.
 ;;;
-;;; %LeanXmssVerify(key, sig, fail) takes a 32-byte message on the stack. It
-;;; jumps to fail unless the 1556 bytes at calldata offset sig are a signature
-;;; of the message under the public key at calldata offset key. It verifies at
-;;; any leaf of the key, so a caller that only takes some leaves checks the
-;;; leaf index itself. The caller also checks the size of the calldata.
-;;; %LeanXmssCodeword is its check of the digest, which the tests also run by
-;;; itself. %ProofMessage computes the message of a proof of possession.
+;;; %LeanXmssVerify(key, sig, fail) takes a 36-byte message on the stack as two
+;;; words [msg_lo, msg_hi], where msg_hi is the first 32 bytes and msg_lo has
+;;; the last 4 bytes in its low 32 bits. It jumps to fail unless the 1894 bytes
+;;; at calldata offset sig are a signature of the message under the 36-byte
+;;; public key at calldata offset key. It verifies at any leaf of the key, so a
+;;; caller that only takes some leaves checks the leaf index itself. The caller
+;;; also checks the size of the calldata. %LeanXmssCodeword is its check of the
+;;; digest, which the tests also run by itself. %ProofMessage computes the
+;;; 36-byte message of a proof of possession.
 ;;;
-;;; The scheme is one XMSS tree of height 32 over one-time keys of 64 hash
-;;; chains with 4 positions each, on Keccak-256 truncated to 16 bytes. The
-;;; spec is leanVM's, at its release bindings-v0.21.0: the note in
-;;; doc/lean_xmss and the statement in formal/Statement/LeanXmss.lean.
+;;; The scheme is one XMSS tree of height 32 over WOTS+C one-time keys of 72
+;;; hash chains with 4 positions each, on Keccak-256 truncated to 18 bytes. The
+;;; spec is leanVM's, at its release bindings-v0.23.0-beta.2: the note in
+;;; doc/lean_xmss/main.tex and the statement in formal/Statement/LeanXmss.lean.
 ;;;
-;;;     public key (32):   root (16) ++ parameter P (16)
-;;;     signature (1556):  leaf index (4) ++ randomizer (16) ++
-;;;                        64 chain values (1024) ++ 32 siblings (512)
+;;;     public key (36):   root (18) ++ parameter P (18)
+;;;     message (36):      M[0:32] (32) ++ M[32:36] (4)
+;;;     signature (1894):  leaf index (4, LE) ++ randomizer R (18) ++
+;;;                        72 chain values (1296) ++ 32 siblings (576)
 ;;;
 ;;; A signature is verified in four steps:
 ;;;
-;;;   1. The digest is the hash of the message and the randomizer. It has 64
-;;;      digits of 2 bits. It must be a codeword: its digits sum to 133.
+;;;   1. The digest is the hash of R, P, root, the 28-byte domain frame, the
+;;;      36-byte message and the big-endian leaf index. Its 18 bytes have 72
+;;;      digits of 2 bits, MSB-first (FIPS 205 base_2b). It must be a codeword:
+;;;      its digits sum to 147.
 ;;;   2. Chain i starts at the position its digit gives and ends at position 3,
 ;;;      so its value in the signature is hashed 3 minus the digit times. Over
-;;;      the 64 chains of a codeword that is 59 hashes.
-;;;   3. The leaf is the hash of the 64 chain ends.
+;;;      the 72 chains of a codeword that is 69 hashes.
+;;;   3. The leaf is the hash of the 72 chain ends.
 ;;;   4. The leaf and the 32 siblings reach a root. The leaf is at level 0,
 ;;;      and the node of level l on the path is a right child when bit l of
 ;;;      the leaf index is set.
 ;;;
-;;; The signature verifies when that root is the public key's. That is 93
+;;; The signature verifies when that root is the public key's. That is 103
 ;;; hashes.
 ;;;
 ;;; Names that start with a lower-case letter are local to this file.
@@ -41,72 +46,71 @@
 ;;; The signature is read from calldata and never copied. Memory only has the
 ;;; inputs of the hashes.
 ;;;
-;;; A hash value is 16 bytes, kept in the high half of a word. MSTORE writes it
-;;; with the 16 bytes that follow it in its word. The buffers have room for
-;;; those bytes, so a write never reaches another buffer. Within a buffer, the
-;;; next write covers them:
+;;; A hash value is 18 bytes, kept in the high 18 bytes of a word. MSTORE
+;;; writes it with the 14 bytes that follow it in its word. The buffers have
+;;; room for those bytes, so a write never reaches another buffer. Within a
+;;; buffer, the next write covers them:
 ;;;
-;;;  - The input of a chain step is P | A, the value and the chain index. A is
-;;;    the address of the hash, which only depends on the position the step
-;;;    leaves. So there is one buffer per position, and its P | A is written
-;;;    once. A step writes the value and then the index over what came with
-;;;    the value.
-;;;  - The ends of the chains are written in order, 16 bytes apart. What comes
-;;;    with an end lands where the next one goes, and after the last one there
-;;;    is room.
-;;;  - A path node is written before its sibling. What comes with the node
-;;;    lands where the sibling goes, or past the hash input, and the sibling is
-;;;    copied as 16 bytes.
+;;;  - The 122-byte digest input is written in X from 0x00 to 0x7a (the final
+;;;    MSTORE at 0x76 reaches 0x96), before the other buffers are initialized.
+;;;  - A tweakable hash input starts with 40 bytes P ++ ADRS^c:
+;;;      word 0 (+0x00, 32B): P (18) ++ 0^9 (9) ++ typ (1) ++ keypair (4, BE)
+;;;      word 1 (+0x20,  8B): word2 (4, BE) ++ word3 (4, BE)
+;;;    For a chain step (58 bytes), typ = 0, keypair = e, word2 = chain index,
+;;;    word3 = position left (0, 1 or 2), followed by the 18-byte value at
+;;;    +0x28. There is one buffer per position, so word 0 and word 1 are
+;;;    written once; each step writes the chain index byte with MSTORE8 at
+;;;    +0x23 and the value with MSTORE at +0x28 (reaching +0x48).
+;;;  - The 72 ends of the chains are written in order from mem_ends, 18 bytes
+;;;    apart. What comes with an end lands where the next one goes, and after
+;;;    the last one (written at 0x616..0x636) there is room up to
+;;;    LeanXmssMemoryEnd.
+;;;  - A path node (76 bytes) is hashed in X after the leaf is computed. Its
+;;;    word 0 (typ = 2, keypair = 0) is constant and written once. Each level
+;;;    writes word 1 (level ++ parent index) at +0x20, then the node at +0x28
+;;;    or +0x3a (reaching at most +0x5a), and copies the 18-byte sibling to the
+;;;    other child slot.
 ;;;
-;;; The buffers follow one another. X is written up to 0x60, by the digest, Y
-;;; up to 0xb0, Z up to 0x100 and the leaf up to 0x530, which is
-;;; LeanXmssMemoryEnd.
+;;; The buffers follow one another. During the chain loop, X is written up to
+;;; 0x48, Y (at 0x50) up to 0x98, Z (at 0xa0) up to 0xe8, and the leaf (at
+;;; 0xf0) up to 0x636, which is LeanXmssMemoryEnd.
 
-#define mem_x = 0x00         ; a step that leaves position 2, the digest and the path nodes
-#define mem_y = 0x60         ; a step that leaves position 1
-#define mem_z = 0xb0         ; a step that leaves position 0
-#define mem_leaf = 0x100     ; the leaf: its P | A
-#define mem_ends = 0x120     ; and its 64 chain ends, up to 0x520
+#define mem_x = 0x00         ; digest, step leaving position 2, and path nodes
+#define mem_y = 0x50         ; step leaving position 1
+#define mem_z = 0xa0         ; step leaving position 0
+#define mem_leaf = 0xf0      ; the leaf: word 0 at 0xf0, 8 zero bytes at 0x110
+#define mem_ends = 0x118     ; and its 72 chain ends, up to 0x628 (last MSTORE ends at 0x636)
 
 ;;; %LeanXmssVerify writes memory from 0 to here, and reads nothing past it.
-#define LeanXmssMemoryEnd = 0x530
+#define LeanXmssMemoryEnd = 0x636
 
-#define leaf_size = 1056     ; the size of the input of the leaf
-#define values_size = 16 * 64 ; the 64 chain values, 16 bytes each
+#define leaf_size = 1336     ; 40 + 72 * 18, the size of the input of the leaf
+#define chain_count = 72     ; 72 chains, 4 per byte of the 18-byte digest
 
-;;; The offsets of the parts of a signature after its leaf index.
+;;; The offsets of the parts of a signature after its 4-byte leaf index.
 #define sig_randomizer = 4
-#define sig_values = 20
-#define sig_siblings = 1044
+#define sig_values = 22
+#define sig_siblings = 1318
 
 ;;; ----------------------------------------------------------------------------
-;;; ADDRESSES ------------------------------------------------------------------
+;;; ADDRESSES & DOMAIN FRAME ---------------------------------------------------
 ;;; ----------------------------------------------------------------------------
 
-;;; The first word of a hash input is P | A: the parameter in its high half and
-;;; the address in its low half. The address starts with four bytes of index,
-;;; little-endian: the leaf index, and for a path node its index on its level.
-;;; In the word, that index is at bit 96, the level of a path node at bit 88
-;;; and the type of the hash at bit 64.
+;;; Word 0 of every tweakable hash input is P (18B) ++ 0^9 (9B) ++ typ (1B) ++
+;;; keypair (4B, BE), so typ sits at bit 32 (0 = chain, 1 = leaf, 2 = tree) and
+;;; keypair sits in bits 0..31.
+#define leaf_type = 1 << 32
+#define tree_type = 2 << 32
 
-#define step_from_0 = 1 << 64  ; a chain step, plus 32 times the position it leaves
-#define step_from_1 = 33 << 64
-#define step_from_2 = 65 << 64
-#define leaf_type = 2 << 64
-#define tree_type = 3 << 64
-#define digest_type = 12 << 64
+;;; The 28-byte domain frame of the message digest:
+;;;   BE_8(0) ++ BE_8(26) ++ "leanXMSS:n18:h32:w4v72T147"
+;;; Its leading byte is zero, so pushing the low 27 bytes and shifting left by
+;;; 32 bits left-aligns all 28 bytes without trailing zero push bytes.
+#define frame = 0x1a6c65616e584d53533a6e31383a6833323a773476373254313437
 
-;;; The index of a node is half the index of its child. It is little-endian,
-;;; so each of its four bytes is the byte of the child's index shifted right
-;;; by one bit, with the low bit of the next byte on top. In the word, the
-;;; first is the word shifted right by one, and the second the word shifted
-;;; left by 15. These two masks keep the bits of each that belong to the index.
-#define index_shifted = 0x7f7f7f7f << 96
-#define index_carried = 0x80808000 << 96
-
-;;; The hash input of a path node is in X: P | A and the two children.
-#define node_left = mem_x + 0x20  ; its left child
-#define node_right = mem_x + 0x30 ; its right child
+;;; The two 18-byte child slots of a path node in X (0x28 ^ 0x12 == 0x3a).
+#define node_left = mem_x + 0x28
+#define node_right = mem_x + 0x3a
 
 ;;; ----------------------------------------------------------------------------
 ;;; PROOF OF POSSESSION --------------------------------------------------------
@@ -114,12 +118,13 @@
 
 #define pop_domain = .keccak256("leanXMSS registration proof of possession v1")
 
-;;; ProofMessage computes the message that a proof of possession signs:
+;;; ProofMessage computes the 36-byte message that a proof of possession signs:
 ;;;
-;;;     keccak256(pop_domain ++ chain_id ++ calldata[0:80])
+;;;     keccak256(pop_domain ++ chain_id ++ calldata[0:84]) ++ 0x00000000
 ;;;
-;;; with the chain id as a 32-byte word. The 80 bytes are the public key that
-;;; is registered and the leanXMSS public key. It writes memory from 0 to 0x90.
+;;; with the chain id as a 32-byte word. The 84 bytes are the 48-byte BLS
+;;; public key and the 36-byte leanXMSS public key. It leaves [msg_lo, msg_hi]
+;;; on the stack, with msg_lo = 0 pushed after writing memory (0 to 0x94).
 #define %ProofMessage {      ; []
     push pop_domain          ; [domain]
     push 0                   ; [0, domain]
@@ -127,29 +132,29 @@
     chainid                  ; [chainid]
     push 32                  ; [32, chainid]
     mstore                   ; []
-    push 80                  ; [size]
+    push 84                  ; [size]
     push 0                   ; [ost, size]
     push 64                  ; [dest, ost, size]
     calldatacopy             ; []
-    push 144                 ; [size]
+    push 148                 ; [size]
     push 0                   ; [ost, size]
-    keccak256                ; [message]
+    keccak256                ; [msg_hi]
+    push 0                   ; [msg_lo, msg_hi]
 }
 
 ;;; ----------------------------------------------------------------------------
 ;;; CODEWORD -------------------------------------------------------------------
 ;;; ----------------------------------------------------------------------------
 
-;;; LeanXmssCodeword jumps to fail unless the digest is a codeword: its 64
-;;; digits sum to 133. The digest is the first 16 bytes of the hash on the
-;;; stack, and its digits are read from it as a little-endian number, so digit
-;;; i is in byte i / 4. The sum doesn't depend on that order.
+;;; LeanXmssCodeword jumps to fail unless the digest is a codeword: its 72
+;;; digits sum to 147. The digest is the first 18 bytes of the hash on the
+;;; stack. The sum doesn't depend on digit order.
 ;;;
 ;;; The digits are summed in pairs, then per byte, then the bytes by a
 ;;; product. No sum carries into the one next to it. A pair of digits sums to
 ;;; at most 6 in its 4 bits, and the two pairs of a byte to at most 12. The
-;;; product by 0x0101..01 puts the sum of the 16 bytes, which is at most 192,
-;;; in byte 16 of the word. That is the high byte of its low half.
+;;; product by 0x0101..01 (18 bytes) puts the sum of the 18 bytes, which is at
+;;; most 216, in byte 14 of the word (32 - 18).
 ;;;
 ;;; The sum of a pair doesn't fit in the two bits of a digit, so the digits are
 ;;; masked before they are added. The sum of a byte fits in the four bits of a
@@ -157,9 +162,9 @@
 ;;; mask then keeps the low half of each byte.
 #define %LeanXmssCodeword(fail) { ; [hash]
     dup1                     ; [hash, hash]
-    push 128                 ; [128, hash, hash]
+    push 112                 ; [112, hash, hash]
     shr                      ; [digits, hash]
-    push 0x33333333333333333333333333333333 ; [m, digits, hash]
+    push 0x333333333333333333333333333333333333 ; [m, digits, hash]
     dup2                     ; [digits, m, digits, hash]
     push 2                   ; [2, digits, m, digits, hash]
     shr                      ; [digits>>2, m, digits, hash]
@@ -172,15 +177,15 @@
     push 4                   ; [4, pairs, pairs, hash]
     shr                      ; [pairs>>4, pairs, hash]
     add                      ; [sums, hash]
-    push 0x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f ; [m, sums, hash]
+    push 0x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f ; [m, sums, hash]
     and                      ; [bytes, hash]
-    push 0x01010101010101010101010101010101 ; [ones, bytes, hash]
+    push 0x010101010101010101010101010101010101 ; [ones, bytes, hash]
     mul                      ; [product, hash]
-    push 16                  ; [16, product, hash]
+    push 14                  ; [14, product, hash]
     byte                     ; [sum, hash]
-    push 133                 ; [133, sum, hash]
-    xor                      ; [133 ^ sum, hash]
-    push $fail               ; [fail, 133 ^ sum, hash]
+    push 147                 ; [147, sum, hash]
+    xor                      ; [147 ^ sum, hash]
+    push $fail               ; [fail, 147 ^ sum, hash]
     jumpi                    ; [hash]
 }
 
@@ -190,261 +195,327 @@
 
 ;;; LeanXmssVerify jumps to fail unless the signature verifies, and it leaves
 ;;; words of its own on the stack when it does. key and sig are the calldata
-;;; offsets of the public key and of the signature. It writes memory from 0 to
-;;; LeanXmssMemoryEnd, and reads nothing past it. It doesn't need that memory
-;;; to be zero.
+;;; offsets of the 36-byte public key and of the 1894-byte signature. It writes
+;;; memory from 0 to LeanXmssMemoryEnd, and reads nothing past it. It doesn't
+;;; need that memory to be zero.
 ;;;
-;;; p is the parameter, in the high half of a word, and pa is P | A with the
-;;; leaf index: every address but a path node's has it.
-#define %LeanXmssVerify(key, sig, fail) { ; [message]
-    ;; The message goes to its place in the input of the digest.
-    push mem_x + 0x20        ; [0x20, message]
-    mstore                   ; []
+;;; p is the 18-byte parameter, in the high 18 bytes of a word (low 14 bytes
+;;; zero). e is the 32-bit leaf index, big-endian, in the low 4 bytes of a word.
+#define %LeanXmssVerify(key, sig, fail) { ; [msg_lo, msg_hi]
+    ;; Assemble the 122-byte digest input in X:
+    ;;   0x00..0x12: R (18)
+    ;;   0x12..0x24: P (18)
+    ;;   0x24..0x36: root (18)
+    ;;   0x36..0x52: FRAME (28)
+    ;;   0x52..0x72: M[0:32] (32)
+    ;;   0x72..0x76: M[32:36] (4)
+    ;;   0x76..0x7a: BE_32(e) (4)
 
-    ;; The parameter is the second half of the public key.
-    push $key                ; [key]
-    calldataload             ; [pubkey]
-    push 128                 ; [128, pubkey]
-    shl                      ; [p]
+    ;; M[32:36] goes at 0x72 (disjoint from 0x00..0x72).
+    push 224                 ; [224, msg_lo, msg_hi]
+    shl                      ; [msg_lo<<224, msg_hi]
+    push mem_x + 0x72        ; [0x72, msg_lo<<224, msg_hi]
+    mstore                   ; [msg_hi]
 
-    ;; The leaf index is the first four bytes of the signature. The address
-    ;; starts with those four bytes as they are.
-    dup1                     ; [p, p]
-    push $sig                ; [sig, p, p]
-    calldataload             ; [sig[0:32], p, p]
-    push 224                 ; [224, sig[0:32], p, p]
-    shr                      ; [index, p, p]
-    push 96                  ; [96, index, p, p]
-    shl                      ; [a, p, p]
-    or                       ; [pa, p]
+    ;; R is bytes 4..22 of the signature.
+    push $sig + sig_randomizer ; [sig+4, msg_hi]
+    calldataload             ; [r, msg_hi]
+    push mem_x               ; [0, r, msg_hi]
+    mstore                   ; [msg_hi]
 
-    ;; The digest is the hash of P | A, the message and the randomizer.
-    dup1                     ; [pa, pa, p]
-    push digest_type         ; [type, pa, pa, p]
-    or                       ; [pa|type, pa, p]
-    push mem_x               ; [0, pa|type, pa, p]
-    mstore                   ; [pa, p]
-    push $sig + sig_randomizer ; [ost, pa, p]
-    calldataload             ; [randomizer, pa, p]
-    push mem_x + 0x40        ; [0x40, randomizer, pa, p]
-    mstore                   ; [pa, p]
-    push 0x50                ; [0x50, pa, p]
-    push mem_x               ; [0, 0x50, pa, p]
-    keccak256                ; [digest, pa, p]
+    ;; P is bytes 18..36 of the public key, which are the low 18 bytes of
+    ;; key[4:36]. Shifting left by 112 left-aligns P and zeros the low 14 bytes
+    ;; without reading past the public key.
+    push $key + 4            ; [key+4, msg_hi]
+    calldataload             ; [key[4:36], msg_hi]
+    push 112                 ; [112, key[4:36], msg_hi]
+    shl                      ; [p, msg_hi]
+    dup1                     ; [p, p, msg_hi]
+    push mem_x + 0x12        ; [0x12, p, p, msg_hi]
+    mstore                   ; [p, msg_hi]
 
-    %LeanXmssCodeword($fail) ; [digest, pa, p]
+    ;; root is bytes 0..18 of the public key.
+    push $key                ; [key, p, msg_hi]
+    calldataload             ; [root, p, msg_hi]
+    push mem_x + 0x24        ; [0x24, root, p, msg_hi]
+    mstore                   ; [p, msg_hi]
 
-    ;; Write P | A for the three chain steps and for the leaf.
-    dup2                     ; [pa, digest, pa, p]
-    push step_from_2         ; [type, pa, digest, pa, p]
-    or                       ; [pa|type, digest, pa, p]
-    push mem_x               ; [x, pa|type, digest, pa, p]
-    mstore                   ; [digest, pa, p]
-    dup2                     ; [pa, digest, pa, p]
-    push step_from_1         ; [type, pa, digest, pa, p]
-    or                       ; [pa|type, digest, pa, p]
-    push mem_y               ; [y, pa|type, digest, pa, p]
-    mstore                   ; [digest, pa, p]
-    dup2                     ; [pa, digest, pa, p]
-    push step_from_0         ; [type, pa, digest, pa, p]
-    or                       ; [pa|type, digest, pa, p]
-    push mem_z               ; [z, pa|type, digest, pa, p]
-    mstore                   ; [digest, pa, p]
-    dup2                     ; [pa, digest, pa, p]
-    push leaf_type           ; [type, pa, digest, pa, p]
-    or                       ; [pa|type, digest, pa, p]
-    push mem_leaf            ; [leaf, pa|type, digest, pa, p]
-    mstore                   ; [digest, pa, p]
+    ;; FRAME is 28 bytes at 0x36..0x52; its 4 trailing zero bytes are covered
+    ;; by M[0:32] right after.
+    push frame               ; [frame, p, msg_hi]
+    push 32                  ; [32, frame, p, msg_hi]
+    shl                      ; [frame<<32, p, msg_hi]
+    push mem_x + 0x36        ; [0x36, frame<<32, p, msg_hi]
+    mstore                   ; [p, msg_hi]
 
-    ;; The chains. ptr is 16 times the index of the next chain, which is the
-    ;; offset of its value in the signature's values.
-    push 0                   ; [ptr, digest, pa, p]
+    ;; M[0:32] goes at 0x52..0x72.
+    swap1                    ; [msg_hi, p]
+    push mem_x + 0x52        ; [0x52, msg_hi, p]
+    mstore                   ; [p]
 
-pass:                        ; [ptr, digest, pa, p]
-    ;; A pass of the loop does the four chains whose digits are in one byte of
-    ;; the digest. That is byte ptr / 64.
-    dup2                     ; [digest, ptr, digest, pa, p]
-    dup2                     ; [ptr, digest, ptr, digest, pa, p]
-    push 6                   ; [6, ptr, digest, ptr, digest, pa, p]
-    shr                      ; [ptr/64, digest, ptr, digest, pa, p]
-    byte                     ; [d, ptr, digest, pa, p]
+    ;; The leaf index is the first 4 bytes of the signature, little-endian.
+    ;; Byte-swap it into e (uint32, big-endian in the low 4 bytes).
+    push $sig                ; [sig, p]
+    calldataload             ; [w, p]
+    dup1                     ; [w, w, p]
+    push 3                   ; [3, w, w, p]
+    byte                     ; [b3, w, p]
+    push 24                  ; [24, b3, w, p]
+    shl                      ; [b3<<24, w, p]
+    dup2                     ; [w, b3<<24, w, p]
+    push 2                   ; [2, w, b3<<24, w, p]
+    byte                     ; [b2, b3<<24, w, p]
+    push 16                  ; [16, b2, b3<<24, w, p]
+    shl                      ; [b2<<16, b3<<24, w, p]
+    or                       ; [b3b2, w, p]
+    dup2                     ; [w, b3b2, w, p]
+    push 1                   ; [1, w, b3b2, w, p]
+    byte                     ; [b1, b3b2, w, p]
+    push 8                   ; [8, b1, b3b2, w, p]
+    shl                      ; [b1<<8, b3b2, w, p]
+    or                       ; [b3b2b1, w, p]
+    swap1                    ; [w, b3b2b1, p]
+    push 0                   ; [0, w, b3b2b1, p]
+    byte                     ; [b0, b3b2b1, p]
+    or                       ; [e, p]
 
-    ;; threes has a bit set where the digit under it is 3.
-    dup1                     ; [d, d, ptr, digest, pa, p]
-    push 1                   ; [1, d, d, ptr, digest, pa, p]
-    shr                      ; [d>>1, d, ptr, digest, pa, p]
-    dup2                     ; [d, d>>1, d, ptr, digest, pa, p]
-    and                      ; [threes, d, ptr, digest, pa, p]
-    swap2                    ; [ptr, d, threes, digest, pa, p]
+    ;; BE_32(e) goes at 0x76..0x7a, then hash the 122-byte digest input.
+    dup1                     ; [e, e, p]
+    push 224                 ; [224, e, e, p]
+    shl                      ; [e<<224, e, p]
+    push mem_x + 0x76        ; [0x76, e<<224, e, p]
+    mstore                   ; [e, p]
+    push 0x7a                ; [0x7a, e, p]
+    push mem_x               ; [0, 0x7a, e, p]
+    keccak256                ; [digest, e, p]
 
-    %chain(0, $sig + sig_values) ; [ptr, d, threes, digest, pa, p]
-    %chain(1, $sig + sig_values) ; [ptr, d, threes, digest, pa, p]
-    %chain(2, $sig + sig_values) ; [ptr, d, threes, digest, pa, p]
-    %chain(3, $sig + sig_values) ; [ptr, d, threes, digest, pa, p]
+    %LeanXmssCodeword($fail) ; [digest, e, p]
 
-    swap2                    ; [threes, d, ptr, digest, pa, p]
-    pop                      ; [d, ptr, digest, pa, p]
-    pop                      ; [ptr, digest, pa, p]
-    dup1                     ; [ptr, ptr, digest, pa, p]
-    push values_size         ; [size, ptr, ptr, digest, pa, p]
-    xor                      ; [size ^ ptr, ptr, digest, pa, p]
-    jumpi @pass              ; [ptr, digest, pa, p]
+    ;; Initialize word 0 and word 1 of the three chain step buffers and the
+    ;; leaf buffer. pe is P (18) ++ 0^9 (9) ++ typ=0 (1) ++ BE_32(e) (4).
+    dup3                     ; [p, digest, e, p]
+    dup3                     ; [e, p, digest, e, p]
+    or                       ; [pe, digest, e, p]
 
-    pop                      ; [digest, pa, p]
-    pop                      ; [pa, p]
+    dup1                     ; [pe, pe, digest, e, p]
+    push mem_x               ; [x, pe, pe, digest, e, p]
+    mstore                   ; [pe, digest, e, p]
+    push 2                   ; [2, pe, digest, e, p]
+    push 192                 ; [192, 2, pe, digest, e, p]
+    shl                      ; [2<<192, pe, digest, e, p]
+    push mem_x + 0x20        ; [x+0x20, 2<<192, pe, digest, e, p]
+    mstore                   ; [pe, digest, e, p]
 
-    ;; The leaf is the hash of its P | A and the 64 chain ends.
-    push leaf_size           ; [size, pa, p]
-    push mem_leaf            ; [leaf, size, pa, p]
-    keccak256                ; [node, pa, p]
+    dup1                     ; [pe, pe, digest, e, p]
+    push mem_y               ; [y, pe, pe, digest, e, p]
+    mstore                   ; [pe, digest, e, p]
+    push 1                   ; [1, pe, digest, e, p]
+    push 192                 ; [192, 1, pe, digest, e, p]
+    shl                      ; [1<<192, pe, digest, e, p]
+    push mem_y + 0x20        ; [y+0x20, 1<<192, pe, digest, e, p]
+    mstore                   ; [pe, digest, e, p]
 
-    ;; The path. The hash input of a node is P | A and its two children, and
-    ;; tree is P | A without the index and the level of the node. word is the
-    ;; P | A of node. For the leaf it starts as pa, which has the index of the
-    ;; leaf as a node.
-    swap2                    ; [p, pa, node]
-    push tree_type           ; [type, p, pa, node]
-    or                       ; [tree, pa, node]
-    swap2                    ; [node, pa, tree]
-    swap1                    ; [pa, node, tree]
+    dup1                     ; [pe, pe, digest, e, p]
+    push mem_z               ; [z, pe, pe, digest, e, p]
+    mstore                   ; [pe, digest, e, p]
+    push 0                   ; [0, pe, digest, e, p]
+    push mem_z + 0x20        ; [z+0x20, 0, pe, digest, e, p]
+    mstore                   ; [pe, digest, e, p]
 
-    ;; k is 16 times the level of the parent of node, from 1 to 32. That is
-    ;; the level in its place in the word once shifted by 84 bits, and the
-    ;; offset of the sibling of node from 16 bytes before the siblings.
-    push 16                  ; [k, pa, node, tree]
+    push leaf_type           ; [leaf_type, pe, digest, e, p]
+    or                       ; [pe|leaf_type, digest, e, p]
+    push mem_leaf            ; [leaf, pe|leaf_type, digest, e, p]
+    mstore                   ; [digest, e, p]
+    push 0                   ; [0, digest, e, p]
+    push mem_leaf + 0x20     ; [leaf+0x20, 0, digest, e, p]
+    mstore                   ; [digest, e, p]
 
-level:                       ; [k, word, node, tree]
-    ;; node is a right child when its index is odd. The low bit of the index
-    ;; is bit 120 of word. s is 16 then and zero otherwise, so the xor with s
-    ;; swaps the places of the two children. node is written first: the 16
-    ;; bytes that come with it land where its sibling goes, or past the hash
-    ;; input. The sibling is copied as 16 bytes.
-    dup2                     ; [word, k, word, node, tree]
-    push 116                 ; [116, word, k, word, node, tree]
-    shr                      ; [word>>116, k, word, node, tree]
-    push 16                  ; [16, word>>116, k, word, node, tree]
-    and                      ; [s, k, word, node, tree]
-    swap3                    ; [node, k, word, s, tree]
-    dup4                     ; [s, node, k, word, s, tree]
-    push node_left           ; [left, s, node, k, word, s, tree]
-    xor                      ; [left^s, node, k, word, s, tree]
-    mstore                   ; [k, word, s, tree]
-    swap2                    ; [s, word, k, tree]
-    push node_right          ; [right, s, word, k, tree]
-    xor                      ; [right^s, word, k, tree]
-    dup3                     ; [k, right^s, word, k, tree]
-    push $sig + sig_siblings - 16 ; [siblings-16, k, right^s, word, k, tree]
-    add                      ; [ost, right^s, word, k, tree]
-    push 16                  ; [16, ost, right^s, word, k, tree]
-    swap2                    ; [right^s, ost, 16, word, k, tree]
-    calldatacopy             ; [word, k, tree]
+    ;; The chains. i is the index of the next chain (0..72). ptr is the byte
+    ;; offset of the first chain of the current pass (72 * (i / 4)), updated
+    ;; once per pass of 4 chains.
+    push 0                   ; [ptr, digest, e, p]
+    push 0                   ; [i, ptr, digest, e, p]
 
-    ;; The P | A of the parent: its index is half the index of node, and it
-    ;; has the level.
-    dup1                     ; [word, word, k, tree]
-    push 1                   ; [1, word, word, k, tree]
-    shr                      ; [word>>1, word, k, tree]
-    push index_shifted       ; [mask, word>>1, word, k, tree]
-    and                      ; [shifted, word, k, tree]
-    swap1                    ; [word, shifted, k, tree]
-    push 15                  ; [15, word, shifted, k, tree]
-    shl                      ; [word<<15, shifted, k, tree]
-    push index_carried       ; [mask, word<<15, shifted, k, tree]
-    and                      ; [carried, shifted, k, tree]
-    or                       ; [index, k, tree]
-    dup2                     ; [k, index, k, tree]
-    push 84                  ; [84, k, index, k, tree]
-    shl                      ; [level, index, k, tree]
-    or                       ; [index|level, k, tree]
-    dup3                     ; [tree, index|level, k, tree]
-    or                       ; [word, k, tree]
-    dup1                     ; [word, word, k, tree]
-    push mem_x               ; [x, word, word, k, tree]
-    mstore                   ; [word, k, tree]
-    push 0x40                ; [0x40, word, k, tree]
-    push mem_x               ; [x, 0x40, word, k, tree]
-    keccak256                ; [node, word, k, tree]
+pass:                        ; [i, ptr, digest, e, p]
+    ;; A pass of the loop does the four chains whose digits are in byte i / 4
+    ;; of the digest, MSB-first.
+    dup3                     ; [digest, i, ptr, digest, e, p]
+    dup2                     ; [i, digest, i, ptr, digest, e, p]
+    push 2                   ; [2, i, digest, i, ptr, digest, e, p]
+    shr                      ; [i/4, digest, i, ptr, digest, e, p]
+    byte                     ; [d, i, ptr, digest, e, p]
 
-    swap2                    ; [k, word, node, tree]
-    push 16                  ; [16, k, word, node, tree]
-    add                      ; [k, word, node, tree]
-    dup1                     ; [k, k, word, node, tree]
-    push 16 * 33             ; [end, k, k, word, node, tree]
-    xor                      ; [end ^ k, k, word, node, tree]
-    jumpi @level             ; [k, word, node, tree]
+    ;; threes has a bit set where the digit under it is 3 (at bits 6, 4, 2, 0).
+    dup1                     ; [d, d, i, ptr, digest, e, p]
+    push 1                   ; [1, d, d, i, ptr, digest, e, p]
+    shr                      ; [d>>1, d, i, ptr, digest, e, p]
+    dup2                     ; [d, d>>1, d, i, ptr, digest, e, p]
+    and                      ; [threes, d, i, ptr, digest, e, p]
+    swap2                    ; [i, d, threes, ptr, digest, e, p]
 
-    pop                      ; [word, node, tree]
-    pop                      ; [node, tree]
+    %chain(0, $sig + sig_values) ; [i, d, threes, ptr, digest, e, p]
+    %chain(1, $sig + sig_values) ; [i, d, threes, ptr, digest, e, p]
+    %chain(2, $sig + sig_values) ; [i, d, threes, ptr, digest, e, p]
+    %chain(3, $sig + sig_values) ; [i, d, threes, ptr, digest, e, p]
+
+    swap2                    ; [threes, d, i, ptr, digest, e, p]
+    pop                      ; [d, i, ptr, digest, e, p]
+    pop                      ; [i, ptr, digest, e, p]
+    swap1                    ; [ptr, i, digest, e, p]
+    push 72                  ; [72, ptr, i, digest, e, p]
+    add                      ; [ptr, i, digest, e, p]
+    swap1                    ; [i, ptr, digest, e, p]
+    dup1                     ; [i, i, ptr, digest, e, p]
+    push chain_count         ; [72, i, i, ptr, digest, e, p]
+    xor                      ; [72 ^ i, i, ptr, digest, e, p]
+    jumpi @pass              ; [i, ptr, digest, e, p]
+
+    pop                      ; [ptr, digest, e, p]
+    pop                      ; [digest, e, p]
+    pop                      ; [e, p]
+
+    ;; The leaf is the hash of P ++ ADRS^c (40 bytes) and the 72 chain ends.
+    push leaf_size           ; [size, e, p]
+    push mem_leaf            ; [leaf, size, e, p]
+    keccak256                ; [node, e, p]
+
+    ;; The path. Word 0 of every tree hash input is constant (P ++ 0^9 ++
+    ;; typ=2 ++ keypair=0), written once to mem_x.
+    swap2                    ; [p, e, node]
+    push tree_type           ; [tree_type, p, e, node]
+    or                       ; [tree, e, node]
+    push mem_x               ; [0, tree, e, node]
+    mstore                   ; [e, node]
+
+    ;; lvl is the level of the parent node, from 1 to 32. e is the index of
+    ;; node on its level (starting at the leaf index); e & 1 gives its side and
+    ;; e >> 1 is the index of its parent.
+    push 1                   ; [lvl, e, node]
+
+level:                       ; [lvl, e, node]
+    ;; Write word 1 at mem_x + 0x20: BE_32(lvl) ++ BE_32(e >> 1).
+    dup2                     ; [e, lvl, e, node]
+    push 1                   ; [1, e, lvl, e, node]
+    shr                      ; [parent, lvl, e, node]
+    dup1                     ; [parent, parent, lvl, e, node]
+    push 192                 ; [192, parent, parent, lvl, e, node]
+    shl                      ; [parent<<192, parent, lvl, e, node]
+    dup3                     ; [lvl, parent<<192, parent, lvl, e, node]
+    push 224                 ; [224, lvl, parent<<192, parent, lvl, e, node]
+    shl                      ; [lvl<<224, parent<<192, parent, lvl, e, node]
+    or                       ; [word1, parent, lvl, e, node]
+    push mem_x + 0x20        ; [0x20, word1, parent, lvl, e, node]
+    mstore                   ; [parent, lvl, e, node]
+
+    ;; node is a right child when e is odd. s is 18 then and 0 otherwise, so
+    ;; xor with s swaps node_left (0x28) and node_right (0x3a). node is written
+    ;; first so its trailing 14 bytes land in the sibling slot (covered below)
+    ;; or past the 76-byte hash input.
+    swap2                    ; [e, lvl, parent, node]
+    push 1                   ; [1, e, lvl, parent, node]
+    and                      ; [bit, lvl, parent, node]
+    push 18                  ; [18, bit, lvl, parent, node]
+    mul                      ; [s, lvl, parent, node]
+    swap3                    ; [node, lvl, parent, s]
+    dup4                     ; [s, node, lvl, parent, s]
+    push node_left           ; [left, s, node, lvl, parent, s]
+    xor                      ; [left^s, node, lvl, parent, s]
+    mstore                   ; [lvl, parent, s]
+
+    swap2                    ; [s, parent, lvl]
+    push node_right          ; [right, s, parent, lvl]
+    xor                      ; [right^s, parent, lvl]
+    dup3                     ; [lvl, right^s, parent, lvl]
+    push 18                  ; [18, lvl, right^s, parent, lvl]
+    mul                      ; [18*lvl, right^s, parent, lvl]
+    push $sig + sig_siblings - 18 ; [siblings-18, 18*lvl, right^s, parent, lvl]
+    add                      ; [ost, right^s, parent, lvl]
+    push 18                  ; [18, ost, right^s, parent, lvl]
+    swap2                    ; [right^s, ost, 18, parent, lvl]
+    calldatacopy             ; [parent, lvl]
+
+    push 0x4c                ; [0x4c, parent, lvl]
+    push mem_x               ; [0, 0x4c, parent, lvl]
+    keccak256                ; [node, parent, lvl]
+
+    swap2                    ; [lvl, parent, node]
+    push 1                   ; [1, lvl, parent, node]
+    add                      ; [lvl, parent, node]
+    dup1                     ; [lvl, lvl, parent, node]
+    push 33                  ; [33, lvl, lvl, parent, node]
+    xor                      ; [33 ^ lvl, lvl, parent, node]
+    jumpi @level             ; [lvl, parent, node]
+
+    pop                      ; [parent, node]
+    pop                      ; [node]
 
     ;; node is the root that the signature reaches. The root of the key is the
-    ;; first half of the public key.
-    push $key                ; [key, node, tree]
-    calldataload             ; [pubkey, node, tree]
-    xor                      ; [pubkey ^ node, tree]
-    push 128                 ; [128, pubkey ^ node, tree]
-    shr                      ; [root ^ node[0:16], tree]
-    push $fail               ; [fail, root ^ node[0:16], tree]
-    jumpi                    ; [tree]
-    pop                      ; []
+    ;; first 18 bytes of the public key.
+    push $key                ; [key, node]
+    calldataload             ; [pubkey, node]
+    xor                      ; [pubkey ^ node]
+    push 112                 ; [112, pubkey ^ node]
+    shr                      ; [root ^ node[0:18]]
+    push $fail               ; [fail, root ^ node[0:18]]
+    jumpi                    ; []
 }
 
-;;; chain does the chain at position j of the byte d of the digest, which is
-;;; chain ptr / 16. Its digit is bits 2j and 2j+1 of d, and its value is at
-;;; calldata offset values + ptr.
+;;; chain does the chain at position j (0..3, MSB-first) of the byte d of the
+;;; digest, which is chain i. Its digit is bits (7-2j) and (6-2j) of d, and its
+;;; value is at calldata offset values + ptr + 18*j.
 ;;;
 ;;; The tests go from the most frequent digit to the least: 3, then 2, then 1
 ;;; or 0. A chain at digit 3 is already at its end. Another one enters at the
 ;;; step of its digit and falls through the steps it has left.
-#define %chain(j, values) {  ; [ptr, d, threes]
-    dup1                     ; [ptr, ptr, d, threes]
-    push $values             ; [values, ptr, ptr, d, threes]
-    add                      ; [values+ptr, ptr, d, threes]
-    calldataload             ; [v, ptr, d, threes]
+#define %chain(j, values) {  ; [i, d, threes, ptr]
+    dup4                     ; [ptr, i, d, threes, ptr]
+    push $values + 18 * $j   ; [values+18j, ptr, i, d, threes, ptr]
+    add                      ; [values+18j+ptr, i, d, threes, ptr]
+    calldataload             ; [v, i, d, threes, ptr]
 
-    dup4                     ; [threes, v, ptr, d, threes]
-    push 1 << (2 * $j)       ; [low, threes, v, ptr, d, threes]
-    and                      ; [threes & low, v, ptr, d, threes]
-    jumpi @end               ; [v, ptr, d, threes]
+    dup4                     ; [threes, v, i, d, threes, ptr]
+    push 0x40 >> (2 * $j)    ; [low, threes, v, i, d, threes, ptr]
+    and                      ; [threes & low, v, i, d, threes, ptr]
+    jumpi @end               ; [v, i, d, threes, ptr]
 
-    dup3                     ; [d, v, ptr, d, threes]
-    push 2 << (2 * $j)       ; [high, d, v, ptr, d, threes]
-    and                      ; [d & high, v, ptr, d, threes]
-    jumpi @from2             ; [v, ptr, d, threes]
+    dup3                     ; [d, v, i, d, threes, ptr]
+    push 0x80 >> (2 * $j)    ; [high, d, v, i, d, threes, ptr]
+    and                      ; [d & high, v, i, d, threes, ptr]
+    jumpi @from2             ; [v, i, d, threes, ptr]
 
-    dup3                     ; [d, v, ptr, d, threes]
-    push 1 << (2 * $j)       ; [low, d, v, ptr, d, threes]
-    and                      ; [d & low, v, ptr, d, threes]
-    jumpi @from1             ; [v, ptr, d, threes]
+    dup3                     ; [d, v, i, d, threes, ptr]
+    push 0x40 >> (2 * $j)    ; [low, d, v, i, d, threes, ptr]
+    and                      ; [d & low, v, i, d, threes, ptr]
+    jumpi @from1             ; [v, i, d, threes, ptr]
 
-    %step(mem_z)             ; [v, ptr, d, threes]
-from1:                       ; [v, ptr, d, threes]
-    %step(mem_y)             ; [v, ptr, d, threes]
-from2:                       ; [v, ptr, d, threes]
-    %step(mem_x)             ; [v, ptr, d, threes]
-end:                         ; [v, ptr, d, threes]
+    %step(mem_z)             ; [v, i, d, threes, ptr]
+from1:                       ; [v, i, d, threes, ptr]
+    %step(mem_y)             ; [v, i, d, threes, ptr]
+from2:                       ; [v, i, d, threes, ptr]
+    %step(mem_x)             ; [v, i, d, threes, ptr]
+end:                         ; [v, i, d, threes, ptr]
 
-    ;; The end of the chain goes to the input of the leaf, and ptr moves to
-    ;; the next chain.
-    dup2                     ; [ptr, v, ptr, d, threes]
-    push mem_ends            ; [ends, ptr, v, ptr, d, threes]
-    add                      ; [ends+ptr, v, ptr, d, threes]
-    mstore                   ; [ptr, d, threes]
-    push 16                  ; [16, ptr, d, threes]
-    add                      ; [ptr, d, threes]
+    ;; The end of the chain goes to the input of the leaf, and i moves to the
+    ;; next chain.
+    dup5                     ; [ptr, v, i, d, threes, ptr]
+    push mem_ends + 18 * $j  ; [ends+18j, ptr, v, i, d, threes, ptr]
+    add                      ; [ends+18j+ptr, v, i, d, threes, ptr]
+    mstore                   ; [i, d, threes, ptr]
+    push 1                   ; [1, i, d, threes, ptr]
+    add                      ; [i+1, d, threes, ptr]
 }
 
-;;; step hashes the value v of chain ptr / 16 once, in the buffer buf of the
-;;; position it leaves. The hash input is the buffer's P | A, the value and the
-;;; index of the chain in a byte, followed by zeros.
-#define %step(buf) {         ; [v, ptr]
-    push $buf + 0x20         ; [buf+0x20, v, ptr]
-    mstore                   ; [ptr]
-    dup1                     ; [ptr, ptr]
-    push 244                 ; [244, ptr, ptr]
-    shl                      ; [index, ptr]
-    push $buf + 0x30         ; [buf+0x30, index, ptr]
-    mstore                   ; [ptr]
-    push 0x40                ; [0x40, ptr]
-    push $buf                ; [buf, 0x40, ptr]
-    keccak256                ; [v, ptr]
+;;; step hashes the value v of chain i once, in the buffer buf of the position
+;;; it leaves. The buffer already holds word 0 (P | ADRS^c[0:14]) and word 1's
+;;; zero bytes and BE_32(position). Writing i with MSTORE8 at +0x23 sets
+;;; BE_32(i) in +0x20..+0x24, and MSTORE at +0x28 writes the 18-byte value.
+#define %step(buf) {         ; [v, i]
+    push $buf + 0x28         ; [buf+0x28, v, i]
+    mstore                   ; [i]
+    dup1                     ; [i, i]
+    push $buf + 0x23         ; [buf+0x23, i, i]
+    mstore8                  ; [i]
+    push 0x3a                ; [0x3a, i]
+    push $buf                ; [buf, 0x3a, i]
+    keccak256                ; [v, i]
 }

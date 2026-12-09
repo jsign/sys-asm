@@ -1,6 +1,6 @@
 ;;; leanxmss codeword check wrapper for testing,
 ;;; takes a 32-byte hash from calldata, returns 1 to the caller when its first
-;;; 16 bytes are a codeword and reverts otherwise
+;;; 18 bytes are a codeword and reverts otherwise
 
 #pragma target "prague"
 

@@ -1,13 +1,13 @@
 ;;; leanxmss wrapper for testing,
-;;; takes key ++ message ++ signature from calldata, returns 1 to the caller
-;;; when the signature verifies and reverts otherwise
+;;; takes key (36) ++ message (36) ++ signature (1894) from calldata, returns 1
+;;; to the caller when the signature verifies and reverts otherwise
 
 #pragma target "prague"
 
 #define KEY_OFFSET = 0
-#define MESSAGE_OFFSET = 32
-#define SIGNATURE_OFFSET = 64
-#define INPUT_SIZE = 1620  ; the size of (key ++ message ++ signature)
+#define MESSAGE_OFFSET = 36
+#define SIGNATURE_OFFSET = 72
+#define INPUT_SIZE = 1966  ; the size of (key ++ message ++ signature)
 
     calldatasize           ; [calldatasize]
     push INPUT_SIZE        ; [INPUT_SIZE, calldatasize]
@@ -15,7 +15,11 @@
     jumpi @revert          ; []
 
     push MESSAGE_OFFSET    ; [ost]
-    calldataload           ; [message]
+    calldataload           ; [msg_hi]
+    push MESSAGE_OFFSET + 32 ; [ost+32, msg_hi]
+    calldataload           ; [word, msg_hi]
+    push 224               ; [224, word, msg_hi]
+    shr                    ; [msg_lo, msg_hi]
     %LeanXmssVerify(KEY_OFFSET, SIGNATURE_OFFSET, @revert) ; []
 
     ;; write the result to memory and return it

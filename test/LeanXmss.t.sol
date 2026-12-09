@@ -7,11 +7,12 @@ import {Vm} from "forge-std/Vm.sol";
 // The address the tests put a wrapper of the leanXMSS verifier at.
 address constant leanXmss = 0x000000000000000000000000000000000000CcCc;
 
-uint256 constant key_size = 32;
-uint256 constant message_size = 32;
-uint256 constant signature_size = 1556;
+uint256 constant key_size = 36;
+uint256 constant message_size = 36;
+uint256 constant signature_size = 1894;
+bytes28 constant xmss_frame = hex"001a6c65616e584d53533a6e31383a6833323a773476373254313437";
 
-// The gas a call to a wrapper gets. A verification takes about 17k.
+// The gas a call to a wrapper gets. A verification takes about 20k.
 uint256 constant wrapper_gas = 1_000_000;
 
 // The copy of the vectors of leanxmss-evm-verifier that scripts/pq_vectors.sh
@@ -46,7 +47,7 @@ struct Family {
 
 // LeanXmssVectors reads the vectors.
 abstract contract LeanXmssVectors is Test {
-  uint256 constant case_count = 755;
+  uint256 constant case_count = 756;
   uint256 constant valid_count = 233;
 
   // casePaths returns the directory of every case, from cases.json, which is
@@ -125,7 +126,7 @@ contract LeanXmssVectorsTest is LeanXmssVectors {
   // cases.json. The first three are leanVM's 12 cases, and the others are the
   // suites of leanxmss-evm-verifier.
   function families() internal pure returns (Family[] memory f) {
-    f = new Family[](53);
+    f = new Family[](51);
     uint256 n;
     f[n++] = Family("leanvm", "valid", 1);
     f[n++] = Family("leanvm", "changed_byte", 9);
@@ -147,16 +148,15 @@ contract LeanXmssVectorsTest is LeanXmssVectors {
     f[n++] = Family("leaf_index", "changed_bit", 96);
     f[n++] = Family("leaf_index", "reversed_bytes", 1);
     f[n++] = Family("codeword", "off_by_one", 6);
-    f[n++] = Family("codeword", "bit_of_sum", 6);
-    f[n++] = Family("codeword", "low_bits_of_sum", 6);
-    f[n++] = Family("codeword", "old_target", 4);
+    f[n++] = Family("codeword", "bit_of_sum", 8);
+    f[n++] = Family("codeword", "low_bits_of_sum", 4);
     f[n++] = Family("codeword", "steps", 2);
     f[n++] = Family("codeword", "wrong_constant", 2);
     f[n++] = Family("tampered", "randomizer_bit", 6);
     f[n++] = Family("tampered", "message_bit", 6);
     f[n++] = Family("tampered", "parameter_bit", 6);
     f[n++] = Family("tampered", "other_codeword", 3);
-    f[n++] = Family("tampered", "chain_value_bit", 66);
+    f[n++] = Family("tampered", "chain_value_bit", 72);
     f[n++] = Family("tampered", "sibling_bit", 45);
     f[n++] = Family("tampered", "other_key", 6);
     f[n++] = Family("tampered", "other_message", 3);
@@ -164,19 +164,18 @@ contract LeanXmssVectorsTest is LeanXmssVectors {
     f[n++] = Family("transplant", "swapped_chain_values", 9);
     f[n++] = Family("transplant", "swapped_siblings", 9);
     f[n++] = Family("transplant", "two_signatures", 16);
-    f[n++] = Family("root", "zero_root_early_exit", 5);
+    f[n++] = Family("root", "zero_root_early_exit", 4);
     f[n++] = Family("root", "zero_root", 3);
     f[n++] = Family("root", "zero_key", 1);
-    f[n++] = Family("root", "changed_bit", 26);
+    f[n++] = Family("root", "changed_bit", 28);
     f[n++] = Family("root", "folded_halves", 5);
     f[n++] = Family("root", "swapped_children", 12);
     f[n++] = Family("root", "value_on_the_way", 99);
     f[n++] = Family("root", "swapped_halves_of_key", 3);
     f[n++] = Family("root", "refilled", 3);
     f[n++] = Family("length", "shorter", 2);
-    f[n++] = Family("length", "longer", 13);
-    f[n++] = Family("length", "old_size", 2);
-    f[n++] = Family("length", "key_or_message", 5);
+    f[n++] = Family("length", "longer", 11);
+    f[n++] = Family("length", "key_or_message", 7);
     f[n++] = Family("degenerate", "same_byte", 2);
     f[n++] = Family("full_key", "next_leaf", 1);
     f[n++] = Family("full_key", "two_signatures", 8);
@@ -269,7 +268,7 @@ contract LeanXmssVectorsTest is LeanXmssVectors {
     }
     assertEq(seen[0], accepted.length);
     assertEq(seen[1], rejected.length);
-    assertEq(seen[2], 25, "unexpected number of cases with no answer");
+    assertEq(seen[2], 23, "unexpected number of cases with no answer");
   }
 
   // testLeavesOfValidCases checks the leaf of the valid cases that are named
@@ -359,9 +358,9 @@ abstract contract LeanXmssWrapperTest is LeanXmssVectors {
   // --------------------------------------------------------------------------
 
   // testCases runs every case of the vectors. The wrapper accepts the 233
-  // that verify and rejects the others, of which 25 have a field of the wrong
+  // that verify and rejects the others, of which 23 have a field of the wrong
   // size. The vectors have valid cases at leaves that take each side at each
-  // level of the path, and with each of the 64 chains at each of the 4
+  // level of the path, and with each of the 72 chains at each of the 4
   // digits. Each rejected case is for a mistake that a verifier can make and
   // still accept every valid signature.
   function testCases() public view {
@@ -375,7 +374,7 @@ abstract contract LeanXmssWrapperTest is LeanXmssVectors {
       // With the right size, the wrapper would read the fields at other
       // offsets.
       bytes memory input = inputOf(c);
-      assertEq(input.length == inputOf(new bytes(32), new bytes(32), new bytes(1556), 0).length, rightSize(c), c.path);
+      assertEq(input.length == inputOf(new bytes(key_size), new bytes(message_size), new bytes(signature_size), 0).length, rightSize(c), c.path);
 
       assertEq(verifies(input), c.output == Output.True, c.path);
       if (c.output == Output.True) {
@@ -391,7 +390,7 @@ abstract contract LeanXmssWrapperTest is LeanXmssVectors {
   //   +------+-----------+---------+-------+------------+--------+----------+
   //   | root | parameter | message | index | randomizer | values | siblings |
   //   +------+-----------+---------+-------+------------+--------+----------+
-  //      16       16          32       4         16        1024      512
+  //      18       18          36       4         18        1296      576
   //
   // A bit that the wrapper doesn't read changes nothing. Every node of the
   // path is a left child at leaf 0 and a right child at the last leaf.
@@ -413,7 +412,7 @@ abstract contract LeanXmssWrapperTest is LeanXmssVectors {
   // rejected: a valid input cut short, or with zeros after it. The input is
   // of the valid case whose last sibling is zeros, so a wrapper that doesn't
   // look at the size accepts it without its last bytes. The sizes go from no
-  // calldata to 1700 bytes, and then the size of an input plus 256 and plus
+  // calldata to 2100 bytes, and then the size of an input plus 256 and plus
   // 65,536, which a comparison of the low bytes of the size takes for the
   // right one.
   function testInputSize() public view {
@@ -422,7 +421,7 @@ abstract contract LeanXmssWrapperTest is LeanXmssVectors {
     assertTrue(verifies(valid), c.path);
 
     bytes memory input = bytes.concat(valid, new bytes(65536));
-    for (uint256 size = 0; size <= 1700; size++) {
+    for (uint256 size = 0; size <= 2100; size++) {
       checkSize(input, size, size == valid.length);
     }
     checkSize(input, valid.length + 256, false);
@@ -547,9 +546,9 @@ contract LeanXmssTest is LeanXmssWrapperTest {
 // key and the signature at the calldata offsets of a request, and in memory
 // full of 0xff bytes. Its calldata is
 //
-//   message (32) ++ 16 bytes ++ key (32) ++ filler ++ signature (1556)
+//   message (36) ++ 12 bytes ++ key (36) ++ filler ++ signature (1894)
 //
-// and it doesn't read the 16 bytes or the filler. The wrapper also checks that
+// and it doesn't read the 12 bytes or the filler. The wrapper also checks that
 // the verifier writes no memory past LeanXmssMemoryEnd, and reverts with data
 // if it does, which fails these tests.
 abstract contract LeanXmssOffsetsTest is LeanXmssWrapperTest {
@@ -562,11 +561,11 @@ abstract contract LeanXmssOffsetsTest is LeanXmssWrapperTest {
     override
     returns (bytes memory)
   {
-    return bytes.concat(message, filled(16, filler), key, filled(fillerSize(), filler), signature);
+    return bytes.concat(message, filled(12, filler), key, filled(fillerSize(), filler), signature);
   }
 
   function unread(uint256 offset) internal pure override returns (bool) {
-    return (offset >= 32 && offset < 48) || (offset >= 80 && offset < 80 + fillerSize());
+    return (offset >= 36 && offset < 48) || (offset >= 84 && offset < 84 + fillerSize());
   }
 
   // testUnreadBytes runs every case with the bytes that the wrapper doesn't
@@ -618,34 +617,34 @@ contract LeanXmssValidatorOffsetsTest is LeanXmssOffsetsTest {
 // LeanXmssCodewordTest tests the codeword check of the verifier by itself,
 // through the wrapper of src/common/leanxmss_codeword_test.eas. The wrapper
 // takes the 32 bytes of a hash. It returns the word 1 when the digest, which
-// is the first 16 bytes, is a codeword, and reverts with no data otherwise.
+// is the first 18 bytes, is a codeword, and reverts with no data otherwise.
 //
-// A digest has 64 digits of two bits, and it is a codeword when they sum to
-// 133. Digit i is bits 2i and 2i+1 of the digest as a little-endian number. A
-// digest is a codeword about once in 140,000, so signatures reach few of the
-// digests that the check takes, and none with a sum far from 133. These tests
-// build the digest from its digits.
+// A digest has 72 digits of two bits, and it is a codeword when they sum to
+// 147. Digit i is bits (7 - 2*(i % 4)) and (6 - 2*(i % 4)) of byte i / 4
+// (MSB-first, FIPS 205 base_2b). Signatures reach few of the digests that the
+// check takes, and none with a sum far from 147. These tests build the digest
+// from its digits.
 contract LeanXmssCodewordTest is LeanXmssVectors {
-  uint256 constant target_sum = 133;
+  uint256 constant target_sum = 147;
 
   function setUp() public {
     vm.etch(leanXmss, vm.parseBytes(vm.readFile("bytecode/leanxmss_codeword_test/main.hex")));
   }
 
-  // testEverySum checks digests of every sum from 0 to 192, in eight shapes
+  // testEverySum checks digests of every sum from 0 to 216, in eight shapes
   // each. The sum is put on the digits in one of the four orders of placeOf,
   // either three at a time, so most digits are 3 or 0, or one at a time
   // around the digits, so they are close to each other. A check that leaves a
   // bit of the sum out, or that compares part of it, takes a sum other than
-  // 133 for a codeword, and no signature has a sum like 5 or 165.
+  // 147 for a codeword, and no signature has a sum like 19 or 179.
   function testEverySum() public view {
-    for (uint256 sum = 0; sum <= 192; sum++) {
+    for (uint256 sum = 0; sum <= 216; sum++) {
       for (uint256 order = 0; order < 4; order++) {
-        uint8[64] memory packed;
-        uint8[64] memory spread;
+        uint8[72] memory packed;
+        uint8[72] memory spread;
         for (uint256 k = 0; k < sum; k++) {
           packed[placeOf(order, k / 3)]++;
-          spread[placeOf(order, k % 64)]++;
+          spread[placeOf(order, k % 72)]++;
         }
         check(packed);
         check(spread);
@@ -653,43 +652,43 @@ contract LeanXmssCodewordTest is LeanXmssVectors {
     }
   }
 
-  // testEachDigitAtEachValue puts each of the 64 digits at each of its four
-  // values in a digest that sums to 133, and then moves that digit by one,
-  // which gives 132 and 134. So every bit of the digest counts for what it is
+  // testEachDigitAtEachValue puts each of the 72 digits at each of its four
+  // values in a digest that sums to 147, and then moves that digit by one,
+  // which gives 146 and 148. So every bit of the digest counts for what it is
   // worth. A digit alone in a digest of zeros sums to 3 at most, and says
   // nothing about a digit that the check leaves out.
   function testEachDigitAtEachValue() public view {
-    for (uint256 i = 0; i < 64; i++) {
+    for (uint256 i = 0; i < 72; i++) {
       for (uint8 value = 0; value < 4; value++) {
         // The other digits get what is left, three at a time, from the one
         // after i.
-        uint8[64] memory digits;
+        uint8[72] memory digits;
         digits[i] = value;
         uint256 left = target_sum - value;
         for (uint256 k = 1; left > 0; k++) {
           uint8 take = left >= 3 ? 3 : uint8(left);
-          digits[(i + k) % 64] = take;
+          digits[(i + k) % 72] = take;
           left -= take;
         }
         assertTrue(check(digits), "expected a codeword");
         if (value < 3) {
           digits[i] = value + 1;
-          assertFalse(check(digits), "expected a sum of 134");
+          assertFalse(check(digits), "expected a sum of 148");
         }
         if (value > 0) {
           digits[i] = value - 1;
-          assertFalse(check(digits), "expected a sum of 132");
+          assertFalse(check(digits), "expected a sum of 146");
         }
       }
     }
   }
 
   // testEqualDigits checks the four digests with all their digits equal,
-  // which sum to 0, 64, 128 and 192.
+  // which sum to 0, 72, 144 and 216.
   function testEqualDigits() public view {
     for (uint8 value = 0; value < 4; value++) {
-      uint8[64] memory digits;
-      for (uint256 i = 0; i < 64; i++) {
+      uint8[72] memory digits;
+      for (uint256 i = 0; i < 72; i++) {
         digits[i] = value;
       }
       assertFalse(check(digits), "expected no codeword");
@@ -697,14 +696,14 @@ contract LeanXmssCodewordTest is LeanXmssVectors {
   }
 
   // testFuzzDigest checks any hash. Then it moves digits of it by one until
-  // they sum to 133, from a place that the seed gives, and checks that
+  // they sum to 147, from a place that the seed gives, and checks that
   // codeword.
   function testFuzzDigest(bytes32 hash, uint256 seed) public view {
-    uint8[64] memory digits = digitsOf(bytes16(hash));
+    uint8[72] memory digits = digitsOf(bytes18(hash));
     uint256 sum = sumOf(digits);
     assertEq(isCodeword(hash), sum == target_sum, "unexpected result for a hash");
 
-    for (uint256 i = seed % 64; sum != target_sum; i = (i + 1) % 64) {
+    for (uint256 i = seed % 72; sum != target_sum; i = (i + 1) % 72) {
       if (sum < target_sum && digits[i] < 3) {
         digits[i]++;
         sum++;
@@ -721,11 +720,11 @@ contract LeanXmssCodewordTest is LeanXmssVectors {
   // to 64 bytes, and then 32 plus 256 and plus 65,536, which a comparison of
   // the low bytes of the size takes for the right one.
   function testInputSize() public view {
-    uint8[64] memory digits;
+    uint8[72] memory digits;
     for (uint256 k = 0; k < target_sum; k++) {
       digits[k / 3]++;
     }
-    bytes memory input = bytes.concat(digestOf(digits), new bytes(16 + 65536));
+    bytes memory input = bytes.concat(digestOf(digits), new bytes(14 + 65536));
     for (uint256 size = 0; size <= 64; size++) {
       checkSize(input, size);
     }
@@ -754,10 +753,11 @@ contract LeanXmssCodewordTest is LeanXmssVectors {
   // right sizes, and checks that it is a codeword unless cases.json says that
   // the case fails the codeword check. The digest is the hash of
   //
-  //   parameter (16) ++ leaf index (4) ++ 0 (3) ++ 12 (1) ++ 0 (8) ++ message (32) ++ randomizer (16)
+  //   randomizer (18) ++ parameter (18) ++ root (18) ++ frame (28) ++ message (36) ++ BE_32(e) (4)
   //
-  // where the parameter is the second half of the key, and the leaf index and
-  // the randomizer are the first 20 bytes of the signature.
+  // where root and parameter are the two 18-byte halves of the key, and the
+  // little-endian leaf index and the randomizer are the first 22 bytes of the
+  // signature.
   function testDigestsOfCases() public view {
     string memory list = vm.readFile(string.concat(vectors_dir, "cases.json"));
     string[] memory paths = strings(list, ".cases[*].path");
@@ -777,7 +777,14 @@ contract LeanXmssCodewordTest is LeanXmssVectors {
         }
       }
       bytes32 hash = keccak256(
-        bytes.concat(slice(c.key, 16, 16), slice(c.signature, 0, 4), bytes3(0), bytes1(uint8(12)), bytes8(0), c.message, slice(c.signature, 4, 16))
+        bytes.concat(
+          slice(c.signature, 4, 18),
+          slice(c.key, 18, 18),
+          slice(c.key, 0, 18),
+          xmss_frame,
+          c.message,
+          bytes4(leafIndex(c.signature))
+        )
       );
       assertEq(isCodeword(hash), codeword, paths[i]);
       // Every case that verifies has a codeword.
@@ -791,8 +798,8 @@ contract LeanXmssCodewordTest is LeanXmssVectors {
       }
     }
     // Most of the rejected cases have a codeword too, and fail at the root.
-    assertEq(codewords, 555, "unexpected number of codewords");
-    assertEq(others, 175, "unexpected number of digests that aren't codewords");
+    assertEq(codewords, 562, "unexpected number of codewords");
+    assertEq(others, 171, "unexpected number of digests that aren't codewords");
   }
 
   // --------------------------------------------------------------------------
@@ -800,20 +807,20 @@ contract LeanXmssCodewordTest is LeanXmssVectors {
   // --------------------------------------------------------------------------
 
   // check calls the wrapper with the digest of those digits, which must be a
-  // codeword when they sum to 133 and only then. The wrapper drops the second
-  // half of the hash, so it gets the digest followed by zeros, by 0xff bytes
-  // and by other bytes.
-  function check(uint8[64] memory digits) internal view returns (bool codeword) {
-    bytes16 digest = digestOf(digits);
-    uint8[64] memory read = digitsOf(digest);
-    for (uint256 i = 0; i < 64; i++) {
+  // codeword when they sum to 147 and only then. The wrapper drops the
+  // trailing 14 bytes of the hash, so it gets the digest followed by zeros, by
+  // 0xff bytes and by other bytes.
+  function check(uint8[72] memory digits) internal view returns (bool codeword) {
+    bytes18 digest = digestOf(digits);
+    uint8[72] memory read = digitsOf(digest);
+    for (uint256 i = 0; i < 72; i++) {
       assertEq(read[i], digits[i], "unexpected digit");
     }
 
     codeword = sumOf(digits) == target_sum;
     assertEq(isCodeword(bytes32(digest)), codeword, vm.toString(digest));
-    assertEq(isCodeword(bytes32(digest) | bytes32(uint256(type(uint128).max))), codeword, vm.toString(digest));
-    assertEq(isCodeword(bytes32(digest) | (keccak256(abi.encode(digest)) >> 128)), codeword, vm.toString(digest));
+    assertEq(isCodeword(bytes32(digest) | bytes32(uint256(type(uint112).max))), codeword, vm.toString(digest));
+    assertEq(isCodeword(bytes32(digest) | (keccak256(abi.encode(digest)) >> 144)), codeword, vm.toString(digest));
   }
 
   // isCodeword calls the wrapper with a hash and returns whether it takes its
@@ -832,34 +839,30 @@ contract LeanXmssCodewordTest is LeanXmssVectors {
     }
   }
 
-  // digestOf returns the digest with those 64 digits.
-  function digestOf(uint8[64] memory digits) internal pure returns (bytes16) {
-    bytes memory digest = new bytes(16);
-    for (uint256 i = 0; i < 64; i++) {
-      digest[i / 4] |= bytes1(digits[i] << uint8(2 * (i % 4)));
+  // digestOf returns the digest with those 72 digits (MSB-first).
+  function digestOf(uint8[72] memory digits) internal pure returns (bytes18) {
+    bytes memory digest = new bytes(18);
+    for (uint256 i = 0; i < 72; i++) {
+      digest[i / 4] |= bytes1(digits[i] << uint8(6 - 2 * (i % 4)));
     }
-    return bytes16(digest);
+    return bytes18(digest);
   }
 
-  // digitsOf returns the 64 digits of a digest, read as the spec does: digit
-  // i is the digest as a little-endian number, divided by 4^i, modulo 4.
-  function digitsOf(bytes16 digest) internal pure returns (uint8[64] memory digits) {
-    uint256 number;
-    for (uint256 i = 0; i < 16; i++) {
-      number |= uint256(uint8(digest[i])) << (8 * i);
-    }
-    for (uint256 i = 0; i < 64; i++) {
-      digits[i] = uint8((number / 4 ** i) % 4);
+  // digitsOf returns the 72 digits of a digest, read as the spec does
+  // (MSB-first, FIPS 205 base_2b).
+  function digitsOf(bytes18 digest) internal pure returns (uint8[72] memory digits) {
+    for (uint256 i = 0; i < 72; i++) {
+      digits[i] = (uint8(digest[i / 4]) >> uint8(6 - 2 * (i % 4))) & 3;
     }
   }
 
-  function sumOf(uint8[64] memory digits) internal pure returns (uint256 sum) {
-    for (uint256 i = 0; i < 64; i++) {
+  function sumOf(uint8[72] memory digits) internal pure returns (uint256 sum) {
+    for (uint256 i = 0; i < 72; i++) {
       sum += digits[i];
     }
   }
 
-  // placeOf returns the digit that step k of a walk over the 64 digits is
+  // placeOf returns the digit that step k of a walk over the 72 digits is
   // at, in one of four orders: from the first digit, from the last one, and
   // two that jump.
   function placeOf(uint256 order, uint256 k) internal pure returns (uint256) {
@@ -867,8 +870,8 @@ contract LeanXmssCodewordTest is LeanXmssVectors {
       return k;
     }
     if (order == 1) {
-      return 63 - k;
+      return 71 - k;
     }
-    return order == 2 ? (37 * k + 11) % 64 : (5 * k) % 64;
+    return order == 2 ? (37 * k + 11) % 72 : (5 * k) % 72;
   }
 }

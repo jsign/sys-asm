@@ -2,11 +2,11 @@
 ;;; registrations of post-quantum material for builders.
 ;;;
 ;;; A caller (expected to be a builder's execution address) submits a 48-byte
-;;; builder public key, 32 bytes of post-quantum material and a 1556-byte
+;;; builder public key, 36 bytes of post-quantum material and a 1894-byte
 ;;; leanXMSS proof of possession. The contract charges a fee, checks the proof
 ;;; and queues a record of
 ;;;
-;;;     source_address (20) ++ builder_pubkey (48) ++ pq_data (32)
+;;;     source_address (20) ++ builder_pubkey (48) ++ pq_data (36)
 ;;;
 ;;; and, when called by the system address at the end of a block, dequeues up
 ;;; to MAX_PER_BLOCK records and returns them concatenated. The consensus layer
@@ -58,12 +58,12 @@
 #define MAX_PER_BLOCK = 1024
 #define FEE_UPDATE_FRACTION = 17
 
-#define INPUT_SIZE = 80    ; the size of (pubkey ++ pq_data)
-#define RECORD_SIZE = 100  ; the size of (address ++ pubkey ++ pq_data)
-#define SLOTS_PER_ITEM = 4 ; (addr, pk[0:32], pk[32:48]++data[0:16], data[16:32])
+#define INPUT_SIZE = 84    ; the size of (pubkey ++ pq_data)
+#define RECORD_SIZE = 104  ; the size of (address ++ pubkey ++ pq_data)
+#define SLOTS_PER_ITEM = 4 ; (addr, pk[0:32], pk[32:48]++data[0:16], data[16:36])
 
 ;;; The proof of possession follows the input in calldata.
-#define PROOF_SIZE = 1556  ; the size of a leanXMSS signature
+#define PROOF_SIZE = 1894  ; the size of a leanXMSS signature
 #define REQUEST_SIZE = INPUT_SIZE + PROOF_SIZE ; the size of (pubkey ++ pq_data ++ proof)
 
 #define XMSS_PUBKEY_OFFSET = 48 ; the leanXMSS public key is pq_data
@@ -158,7 +158,7 @@ handle_input:
     ;;  +--------+---------+-------+
     ;;  | pubkey | pq_data | proof |
     ;;  +--------+---------+-------+
-    ;;      48        32      1556
+    ;;      48        36      1894
 
     ;; Check that the value covers the fee.
     callvalue              ; [callvalue, req_fee]
@@ -168,8 +168,8 @@ handle_input:
     ;; Check the proof of possession before anything is written. It is a
     ;; leanXMSS signature at leaf 0, by the key in pq_data. The message it
     ;; signs binds that key to the builder public key and to the chain: it is
-    ;; a hash over the chain id and the input, which is the first 80 bytes of
-    ;; the request.
+    ;; a hash over the chain id and the input, which is the first 84 bytes of
+    ;; the request, padded with four zero bytes to 36 bytes.
 
     ;; The proof has to be at leaf 0, and the verifier accepts a signature at
     ;; any leaf, so the contract checks the leaf here. The leaf index is the
@@ -180,7 +180,7 @@ handle_input:
     shr                    ; [leaf_index]
     jumpi @revert          ; []
 
-    %ProofMessage          ; [message]
+    %ProofMessage          ; [msg_lo, msg_hi]
     %LeanXmssVerify(XMSS_PUBKEY_OFFSET, INPUT_SIZE, @revert) ; []
 
     ;; The request pays the fee and its proof is valid, so increment the
@@ -224,15 +224,15 @@ handle_input:
     push 1                 ; [1, slot, ..]
     add                    ; [slot, ..]
 
-    ;; Slot 3: pq_data[16:32] ++ 16 zero bytes. The proof follows pq_data in
-    ;; calldata, so its first 16 bytes are shifted out.
+    ;; Slot 3: pq_data[16:36] ++ 12 zero bytes. The proof follows pq_data in
+    ;; calldata, so its first 12 bytes are shifted out.
     push 64                ; [64, slot, ..]
-    calldataload           ; [pq_data[16:32] ++ proof[0:16], slot, ..]
-    push 128               ; [128, pq_data[16:32] ++ proof[0:16], slot, ..]
-    shr                    ; [pq_data[16:32], slot, ..]
-    push 128               ; [128, pq_data[16:32], slot, ..]
-    shl                    ; [pq_data[16:32] ++ 0x00..00, slot, ..]
-    swap1                  ; [slot, pq_data[16:32] ++ 0x00..00, ..]
+    calldataload           ; [pq_data[16:36] ++ proof[0:12], slot, ..]
+    push 96                ; [96, pq_data[16:36] ++ proof[0:12], slot, ..]
+    shr                    ; [pq_data[16:36], slot, ..]
+    push 96                ; [96, pq_data[16:36], slot, ..]
+    shl                    ; [pq_data[16:36] ++ 0x00..00, slot, ..]
+    swap1                  ; [slot, pq_data[16:36] ++ 0x00..00, ..]
     sstore                 ; [..]
 
     ;; Assemble the log record: caller ++ input. This overwrites the start
@@ -271,7 +271,7 @@ handle_input:
 ;;;  +------+--------+---------+
 ;;;  | addr | pubkey | pq_data |
 ;;;  +------+--------+---------+
-;;;     20      48        32
+;;;     20      48        36
 ;;;
 ;;; Then update the excess and reset the request count.
 
@@ -347,7 +347,7 @@ accum_loop:
     push 32                ; [32, offset, slotbase, ..]
     add                    ; [offset+32, slotbase, ..]
 
-    ;; mem[offset+84:offset+100] = pq_data[16:32]. The 16 trailing zero bytes
+    ;; mem[offset+84:offset+104] = pq_data[16:36]. The 12 trailing zero bytes
     ;; spill into the next record, which overwrites them, or past the returned
     ;; range.
     swap1                  ; [slotbase, offset, ..]
