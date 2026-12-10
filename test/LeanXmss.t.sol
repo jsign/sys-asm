@@ -602,7 +602,7 @@ contract LeanXmssBuilderOffsetsTest is LeanXmssOffsetsTest {
 }
 
 // LeanXmssValidatorOffsetsTest tests the wrapper with the offsets of the
-// validator contract, where 32 bytes of pq_data are between the key and the
+// validator contract, where 36 bytes of pq_data are between the key and the
 // signature.
 contract LeanXmssValidatorOffsetsTest is LeanXmssOffsetsTest {
   function bytecodeDir() internal pure override returns (string memory) {
@@ -610,7 +610,7 @@ contract LeanXmssValidatorOffsetsTest is LeanXmssOffsetsTest {
   }
 
   function fillerSize() internal pure override returns (uint256) {
-    return 32;
+    return 36;
   }
 }
 

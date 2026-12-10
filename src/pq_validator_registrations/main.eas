@@ -2,11 +2,11 @@
 ;;; registrations of post-quantum material for validators.
 ;;;
 ;;; A caller (expected to be the execution address in a validator's withdrawal
-;;; credentials) submits a 48-byte validator public key, 68 bytes of
+;;; credentials) submits a 48-byte validator public key, 72 bytes of
 ;;; post-quantum material and a 1894-byte leanXMSS proof of possession. The
 ;;; contract charges a fee, checks the proof and queues a record of
 ;;;
-;;;     source_address (20) ++ validator_pubkey (48) ++ pq_data (68)
+;;;     source_address (20) ++ validator_pubkey (48) ++ pq_data (72)
 ;;;
 ;;; and, when called by the system address at the end of a block, dequeues up
 ;;; to MAX_PER_BLOCK records and returns them concatenated. The consensus layer
@@ -59,9 +59,9 @@
 #define MAX_PER_BLOCK = 1024
 #define FEE_UPDATE_FRACTION = 17
 
-#define INPUT_SIZE = 116   ; the size of (pubkey ++ pq_data)
-#define RECORD_SIZE = 136  ; the size of (address ++ pubkey ++ pq_data)
-#define SLOTS_PER_ITEM = 5 ; (addr, pk[0:32], pk[32:48]++data[0:16], data[16:48], data[48:68])
+#define INPUT_SIZE = 120   ; the size of (pubkey ++ pq_data)
+#define RECORD_SIZE = 140  ; the size of (address ++ pubkey ++ pq_data)
+#define SLOTS_PER_ITEM = 5 ; (addr, pk[0:32], pk[32:48]++data[0:16], data[16:48], data[48:72])
 
 ;;; The proof of possession follows the input in calldata.
 #define PROOF_SIZE = 1894  ; the size of a leanXMSS signature
@@ -159,7 +159,7 @@ handle_input:
     ;;  +--------+---------+-------+
     ;;  | pubkey | pq_data | proof |
     ;;  +--------+---------+-------+
-    ;;      48        68      1894
+    ;;      48        72      1894
 
     ;; Check that the value covers the fee.
     callvalue              ; [callvalue, req_fee]
@@ -171,7 +171,7 @@ handle_input:
     ;; it signs binds that key to the validator public key and to the chain:
     ;; it is a hash over the chain id and the first 84 bytes of the request,
     ;; padded with four zero bytes to 36 bytes. The proof does not sign
-    ;; pq_data[36:68].
+    ;; pq_data[36:72].
 
     ;; The proof has to be at leaf 0, and the verifier accepts a signature at
     ;; any leaf, so the contract checks the leaf here. The leaf index is the
@@ -234,15 +234,15 @@ handle_input:
     push 1                 ; [1, slot, ..]
     add                    ; [slot, ..]
 
-    ;; Slot 4: pq_data[48:68] ++ 12 zero bytes. The proof follows pq_data in
-    ;; calldata, so its first 12 bytes are shifted out.
+    ;; Slot 4: pq_data[48:72] ++ 8 zero bytes. The proof follows pq_data in
+    ;; calldata, so its first 8 bytes are shifted out.
     push 96                ; [96, slot, ..]
-    calldataload           ; [pq_data[48:68] ++ proof[0:12], slot, ..]
-    push 96                ; [96, pq_data[48:68] ++ proof[0:12], slot, ..]
-    shr                    ; [pq_data[48:68], slot, ..]
-    push 96                ; [96, pq_data[48:68], slot, ..]
-    shl                    ; [pq_data[48:68] ++ 0x00..00, slot, ..]
-    swap1                  ; [slot, pq_data[48:68] ++ 0x00..00, ..]
+    calldataload           ; [pq_data[48:72] ++ proof[0:8], slot, ..]
+    push 64                ; [64, pq_data[48:72] ++ proof[0:8], slot, ..]
+    shr                    ; [pq_data[48:72], slot, ..]
+    push 64                ; [64, pq_data[48:72], slot, ..]
+    shl                    ; [pq_data[48:72] ++ 0x00..00, slot, ..]
+    swap1                  ; [slot, pq_data[48:72] ++ 0x00..00, ..]
     sstore                 ; [..]
 
     ;; Assemble the log record: caller ++ input. This overwrites the start
@@ -281,7 +281,7 @@ handle_input:
 ;;;  +------+--------+---------+
 ;;;  | addr | pubkey | pq_data |
 ;;;  +------+--------+---------+
-;;;     20      48        68
+;;;     20      48        72
 ;;;
 ;;; Then update the excess and reset the request count.
 
@@ -367,7 +367,7 @@ accum_loop:
     push 32                ; [32, offset, slotbase, ..]
     add                    ; [offset+32, slotbase, ..]
 
-    ;; mem[offset+116:offset+136] = pq_data[48:68]. The 12 trailing zero bytes
+    ;; mem[offset+116:offset+140] = pq_data[48:72]. The 8 trailing zero bytes
     ;; spill into the next record, which overwrites them, or past the returned
     ;; range.
     swap1                  ; [slotbase, offset, ..]

@@ -12,7 +12,7 @@
 ;;;
 ;;; The scheme is one XMSS tree of height 32 over WOTS+C one-time keys of 72
 ;;; hash chains with 4 positions each, on Keccak-256 truncated to 18 bytes. The
-;;; spec is leanVM's, at its release bindings-v0.23.0-beta.2: the note in
+;;; spec is leanVM's, at its release bindings-v0.23.0-beta.3: the note in
 ;;; doc/lean_xmss/main.tex and the statement in formal/Statement/LeanXmss.lean.
 ;;;
 ;;;     public key (36):   root (18) ++ parameter P (18)

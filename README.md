@@ -61,7 +61,7 @@ The EIP-8483 contracts, `pq_validator_registrations` and
 `pq_builder_registrations`, take a leanXMSS signature with every request, as a
 proof of possession of the key it registers. They verify it with the code in
 `src/common/leanxmss.eas`, which both include. That code follows leanVM's
-leanXMSS at its release `bindings-v0.23.0-beta.2`: one XMSS tree of height 32,
+leanXMSS at its release `bindings-v0.23.0-beta.3`: one XMSS tree of height 32,
 a public key of 36 bytes and a signature of 1894. It verifies a signature at
 any leaf of a key. A proof of possession has to be at leaf 0, which each
 contract checks before it runs the verifier.

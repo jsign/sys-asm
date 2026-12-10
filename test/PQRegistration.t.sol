@@ -34,7 +34,7 @@ address constant codewordCheck = 0x000000000000000000000000000000000000EEEe;
 struct Entry {
   bytes blsPubkey;
   bytes xmssPubkey;
-  // The 32 bytes that a validator's request has after the keys. The proof
+  // The 36 bytes that a validator's request has after the keys. The proof
   // doesn't sign them.
   bytes pqData;
   // The 36-byte message that the signature was made for.
@@ -156,10 +156,12 @@ abstract contract PQRegistrationTest is Test {
     assertStorage(count_slot, 1, "unexpected request count");
     assertEq(addr.balance, fee, "the contract keeps the fee");
 
-    // Nothing is written past the request's slots. The first 12 bytes of the
+    // Nothing is written past the request's slots. The first bytes of the
     // proof would otherwise be in the last slot, and the rest after it.
     uint256 last = queue_storage_offset + slotsPerItem() - 1;
-    assertEq(load(last) & type(uint96).max, 0, "proof bytes in the last slot");
+    uint256 trailing = (slotsPerItem() - 1) * 32 - inputSize();
+    uint256 mask = (uint256(1) << (8 * trailing)) - 1;
+    assertEq(load(last) & mask, 0, "proof bytes in the last slot");
     assertStorage(last + 1, 0, "unexpected write past the request");
 
     bytes memory out = systemCall();
@@ -334,7 +336,7 @@ abstract contract PQRegistrationTest is Test {
   // out, left at zero, in another shape or with another value. The verifier
   // accepts each signature for the message of its entry.
   //
-  // The entry withPqData signs M with the trailing 32 bytes of pq_data after
+  // The entry withPqData signs M with the trailing 36 bytes of pq_data after
   // the keys. Only a validator's request has those bytes, so for builders it
   // is one more signature of another message.
   function testWrongMessage() public {
@@ -446,11 +448,11 @@ abstract contract PQRegistrationTest is Test {
 
   // testRequestOfOtherContract checks that a request of the other contract
   // is rejected: a validator's request by the builder contract, and a
-  // builder's request by the validator contract. They differ in the 32 bytes
+  // builder's request by the validator contract. They differ in the 36 bytes
   // between the leanXMSS key and the proof, which only the first has.
   function testRequestOfOtherContract() public {
     Entry memory e = entry(file(), item("proofs", 0));
-    bytes memory other = bytes.concat(e.blsPubkey, e.xmssPubkey, pqDataSize() == 68 ? bytes("") : e.pqData, e.signature);
+    bytes memory other = bytes.concat(e.blsPubkey, e.xmssPubkey, pqDataSize() == 72 ? bytes("") : e.pqData, e.signature);
     assertTrue(other.length != requestOf(e).length);
     checkRejected(address(this), other, 1 ether, "a request of the other contract");
     addRequest(address(this), requestOf(e), 1);
@@ -1257,16 +1259,16 @@ abstract contract PQRegistrationTest is Test {
     e.registers = vm.parseJsonBool(pop, string.concat(key, ".registers"));
     assertEq(e.blsPubkey.length, pubkey_size, key);
     assertEq(e.xmssPubkey.length, 36, key);
-    assertEq(e.pqData.length, 32, key);
+    assertEq(e.pqData.length, 36, key);
     assertEq(e.message.length, 36, key);
     assertEq(e.leafIndex, leafIndex(e.signature), key);
   }
 
   // requestOf builds the request (pubkey ++ pq_data ++ proof) of an entry.
-  // pq_data is the leanXMSS public key. For validators, the 32 bytes of
+  // pq_data is the leanXMSS public key. For validators, the 36 bytes of
   // pqData follow it, which the proof doesn't sign.
   function requestOf(Entry memory e) internal pure returns (bytes memory) {
-    return bytes.concat(e.blsPubkey, e.xmssPubkey, pqDataSize() == 68 ? e.pqData : bytes(""), e.signature);
+    return bytes.concat(e.blsPubkey, e.xmssPubkey, pqDataSize() == 72 ? e.pqData : bytes(""), e.signature);
   }
 
   // popMessage returns the 36-byte M for the two keys of an entry, on the
@@ -1448,7 +1450,7 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
   }
 
   function pqDataSize() internal pure override returns (uint256) {
-    return 68;
+    return 72;
   }
 
   function targetPerBlock() internal pure override returns (uint256) {
@@ -1459,14 +1461,19 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
     return 1024;
   }
 
-  // testUnsignedData checks that the proof doesn't sign the trailing 32 bytes
+  // testUnsignedData checks that the proof doesn't sign the trailing 36 bytes
   // of pq_data: a request registers with those bytes at zero, at 0xff and at
   // other values, and the record has the bytes that were sent.
   function testUnsignedData() public {
-    bytes32[3] memory values = [bytes32(0), bytes32(type(uint256).max), keccak256("other values")];
+    bytes[3] memory values = [
+      new bytes(36),
+      bytes.concat(bytes32(type(uint256).max), bytes4(type(uint32).max)),
+      bytes.concat(keccak256("other values"), bytes4(keccak256("other values tail")))
+    ];
     for (uint256 i = 0; i < values.length; i++) {
+      assertEq(values[i].length, inputSize() - signed_size);
       bytes memory req = makeRequest(i);
-      for (uint256 k = 0; k < 32; k++) {
+      for (uint256 k = 0; k < values[i].length; k++) {
         req[signed_size + k] = values[i][k];
       }
       addRequest(address(this), req, 1);
