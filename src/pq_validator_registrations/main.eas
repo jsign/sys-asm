@@ -3,10 +3,12 @@
 ;;;
 ;;; A caller (expected to be the execution address in a validator's withdrawal
 ;;; credentials) submits a 48-byte validator public key, 72 bytes of
-;;; post-quantum material and a 1894-byte leanXMSS proof of possession. The
-;;; contract charges a fee, checks the proof and queues a record of
+;;; post-quantum material, a 48-byte target public key, a 2-byte sweep
+;;; threshold and a 1894-byte leanXMSS proof of possession. The contract
+;;; charges a fee, checks the proof and queues a record of
 ;;;
-;;;     source_address (20) ++ validator_pubkey (48) ++ pq_data (72)
+;;;     source_address (20) ++ validator_pubkey (48) ++ pq_data (72) ++
+;;;     target_pubkey (48) ++ sweep_threshold (2)
 ;;;
 ;;; and, when called by the system address at the end of a block, dequeues up
 ;;; to MAX_PER_BLOCK records and returns them concatenated. The consensus layer
@@ -15,10 +17,11 @@
 ;;; The first 36 bytes of pq_data are a leanXMSS public key, and the proof is a
 ;;; signature by that key which binds it to the validator public key. This
 ;;; contract verifies the signature with the code of common/leanxmss.eas and
-;;; reverts unless it is valid. The proof is neither stored nor logged.
+;;; reverts unless it is valid. The proof doesn't sign target_pubkey or
+;;; sweep_threshold. The proof is neither stored nor logged.
 ;;;
-;;; The queue follows the EIP-7251 consolidation request contract, with one
-;;; more storage slot per item. There is no fee controller: every request pays
+;;; The queue follows the EIP-7251 consolidation request contract, with six
+;;; storage slots per item. There is no fee controller: every request pays
 ;;; the fixed FEE, before and after the fork that starts the system call.
 ;;; Storage slot 1 is unused so the queue starts at the same slot as in the
 ;;; other request contracts. As in EIP-8282, a system call with non-empty
@@ -46,13 +49,27 @@
 
 #define MAX_PER_BLOCK = 1024
 
-#define INPUT_SIZE = 120   ; the size of (pubkey ++ pq_data)
-#define RECORD_SIZE = 140  ; the size of (address ++ pubkey ++ pq_data)
-#define SLOTS_PER_ITEM = 5 ; (addr, pk[0:32], pk[32:48]++data[0:16], data[16:48], data[48:72])
+#define INPUT_SIZE = 170   ; the size of (pubkey ++ pq_data ++ target ++ threshold)
+#define RECORD_SIZE = 190  ; the size of (address ++ pubkey ++ pq_data ++ target ++ threshold)
+
+;;; A queue item is six slots:
+;;;
+;;;     0: target[40:48] ++ threshold ++ 0x0000 ++ addr
+;;;     1: pk[0:32]
+;;;     2: pk[32:48] ++ data[0:16]
+;;;     3: data[16:48]
+;;;     4: data[48:72] ++ target[0:8]
+;;;     5: target[8:40]
+;;;
+;;; Slots 1 to 5 are the 160 bytes of the input from its start, and slot 0 has
+;;; the 10 bytes that follow them.
+#define SLOTS_PER_ITEM = 6
+#define PACKED_OFFSET = 160 ; the offset of target[40:48] ++ threshold in the input
+#define PACKED_SIZE = 10    ; the size of target[40:48] ++ threshold
 
 ;;; The proof of possession follows the input in calldata.
 #define PROOF_SIZE = 1894  ; the size of a leanXMSS signature
-#define REQUEST_SIZE = INPUT_SIZE + PROOF_SIZE ; the size of (pubkey ++ pq_data ++ proof)
+#define REQUEST_SIZE = INPUT_SIZE + PROOF_SIZE ; the size of (input ++ proof)
 
 #define XMSS_PUBKEY_OFFSET = 48 ; the leanXMSS public key is pq_data[0:36]
 
@@ -104,10 +121,10 @@
 handle_input:
     ;; Write path. Request layout:
     ;;
-    ;;  +--------+---------+-------+
-    ;;  | pubkey | pq_data | proof |
-    ;;  +--------+---------+-------+
-    ;;      48        72      1894
+    ;;  +--------+---------+--------+-----------+-------+
+    ;;  | pubkey | pq_data | target | threshold | proof |
+    ;;  +--------+---------+--------+-----------+-------+
+    ;;      48        72       48         2        1894
 
     ;; Check that the value covers the fee.
     callvalue              ; [callvalue, req_fee]
@@ -119,7 +136,8 @@ handle_input:
     ;; it signs binds that key to the validator public key and to the chain:
     ;; it is a hash over the chain id and the first 84 bytes of the request,
     ;; padded with four zero bytes to 36 bytes. The proof does not sign
-    ;; pq_data[36:72].
+    ;; pq_data[36:72], target or threshold. It follows the input, at
+    ;; INPUT_SIZE.
     %ProofMessage          ; [msg_lo, msg_hi]
     %LeanXmssVerify(XMSS_PUBKEY_OFFSET, INPUT_SIZE, @revert) ; []
 
@@ -133,9 +151,18 @@ handle_input:
     push QUEUE_OFFSET      ; [offset, slots*tail_idx, tail_idx]
     add                    ; [slot, tail_idx]
 
-    ;; Slot 0: source address.
-    caller                 ; [caller, slot, ..]
-    dup2                   ; [slot, caller, slot, ..]
+    ;; Slot 0: target[40:48] ++ threshold ++ 0x0000 ++ source address. The
+    ;; proof follows threshold in calldata, so its first 22 bytes are shifted
+    ;; out.
+    push PACKED_OFFSET     ; [160, slot, ..]
+    calldataload           ; [target[40:48] ++ threshold ++ proof[0:22], slot, ..]
+    push 256 - 8*PACKED_SIZE ; [176, target[40:48] ++ threshold ++ proof[0:22], slot, ..]
+    shr                    ; [target[40:48] ++ threshold, slot, ..]
+    push 256 - 8*PACKED_SIZE ; [176, target[40:48] ++ threshold, slot, ..]
+    shl                    ; [target[40:48] ++ threshold ++ 0x00..00, slot, ..]
+    caller                 ; [caller, target[40:48] ++ threshold ++ 0x00..00, slot, ..]
+    or                     ; [target[40:48] ++ threshold ++ 0x0000 ++ caller, slot, ..]
+    dup2                   ; [slot, target[40:48] ++ threshold ++ 0x0000 ++ caller, slot, ..]
     sstore                 ; [slot, ..]
     push 1                 ; [1, slot, ..]
     add                    ; [slot, ..]
@@ -164,15 +191,18 @@ handle_input:
     push 1                 ; [1, slot, ..]
     add                    ; [slot, ..]
 
-    ;; Slot 4: pq_data[48:72] ++ 8 zero bytes. The proof follows pq_data in
-    ;; calldata, so its first 8 bytes are shifted out.
+    ;; Slot 4: pq_data[48:72] ++ target[0:8].
     push 96                ; [96, slot, ..]
-    calldataload           ; [pq_data[48:72] ++ proof[0:8], slot, ..]
-    push 64                ; [64, pq_data[48:72] ++ proof[0:8], slot, ..]
-    shr                    ; [pq_data[48:72], slot, ..]
-    push 64                ; [64, pq_data[48:72], slot, ..]
-    shl                    ; [pq_data[48:72] ++ 0x00..00, slot, ..]
-    swap1                  ; [slot, pq_data[48:72] ++ 0x00..00, ..]
+    calldataload           ; [pq_data[48:72] ++ target[0:8], slot, ..]
+    dup2                   ; [slot, pq_data[48:72] ++ target[0:8], slot, ..]
+    sstore                 ; [slot, ..]
+    push 1                 ; [1, slot, ..]
+    add                    ; [slot, ..]
+
+    ;; Slot 5: target[8:40].
+    push 128               ; [128, slot, ..]
+    calldataload           ; [target[8:40], slot, ..]
+    swap1                  ; [slot, target[8:40], ..]
     sstore                 ; [..]
 
     ;; Assemble the log record: caller ++ input. This overwrites the start
@@ -208,10 +238,10 @@ handle_input:
 ;;; Dequeue up to MAX_PER_BLOCK records and return them as a contiguous byte
 ;;; array of RECORD_SIZE byte records:
 ;;;
-;;;  +------+--------+---------+
-;;;  | addr | pubkey | pq_data |
-;;;  +------+--------+---------+
-;;;     20      48        72
+;;;  +------+--------+---------+--------+-----------+
+;;;  | addr | pubkey | pq_data | target | threshold |
+;;;  +------+--------+---------+--------+-----------+
+;;;     20      48        72       48         2
 ;;;
 ;;; Then update the inhibitor slot.
 
@@ -247,9 +277,9 @@ accum_loop:
     dup3                   ; [head_idx, i, ..]
     dup2                   ; [i, head_idx, i, ..]
     add                    ; [i+head_idx, i, ..]
-    push SLOTS_PER_ITEM    ; [5, i+head_idx, i, ..]
-    mul                    ; [5*(i+head_idx), i, ..]
-    push QUEUE_OFFSET      ; [offset, 5*(i+head_idx), i, ..]
+    push SLOTS_PER_ITEM    ; [6, i+head_idx, i, ..]
+    mul                    ; [6*(i+head_idx), i, ..]
+    push QUEUE_OFFSET      ; [offset, 6*(i+head_idx), i, ..]
     add                    ; [slotbase, i, ..]
 
     ;; offset = i * RECORD_SIZE
@@ -257,12 +287,23 @@ accum_loop:
     push RECORD_SIZE       ; [size, i, slotbase, i, ..]
     mul                    ; [offset, slotbase, i, ..]
 
-    ;; mem[offset:offset+20] = addr
+    ;; mem[offset:offset+20] = addr. The 12 zero bytes after it are
+    ;; overwritten by pubkey[0:32] next.
     dup2                   ; [slotbase, offset, slotbase, ..]
-    sload                  ; [addr, offset, slotbase, ..]
-    push 96                ; [96, addr, offset, slotbase, ..]
-    shl                    ; [addr<<96, offset, slotbase, ..]
-    dup2                   ; [offset, addr<<96, offset, slotbase, ..]
+    sload                  ; [first, offset, slotbase, ..]
+    dup1                   ; [first, first, offset, slotbase, ..]
+    push 96                ; [96, first, first, offset, slotbase, ..]
+    shl                    ; [addr<<96, first, offset, slotbase, ..]
+    dup3                   ; [offset, addr<<96, first, offset, slotbase, ..]
+    mstore                 ; [first, offset, slotbase, ..]
+
+    ;; mem[offset+180:offset+190] = target[40:48] ++ threshold, the first 10
+    ;; bytes of the first slot. The 22 bytes after them (0x0000 ++ addr) spill
+    ;; into the next record, which overwrites them, or past the returned
+    ;; range.
+    dup2                   ; [offset, first, offset, slotbase, ..]
+    push RECORD_SIZE - PACKED_SIZE ; [180, offset, first, offset, slotbase, ..]
+    add                    ; [offset+180, first, offset, slotbase, ..]
     mstore                 ; [offset, slotbase, ..]
     push 20                ; [20, offset, slotbase, ..]
     add                    ; [offset+20, slotbase, ..]
@@ -297,14 +338,22 @@ accum_loop:
     push 32                ; [32, offset, slotbase, ..]
     add                    ; [offset+32, slotbase, ..]
 
-    ;; mem[offset+116:offset+140] = pq_data[48:72]. The 8 trailing zero bytes
-    ;; spill into the next record, which overwrites them, or past the returned
-    ;; range.
+    ;; mem[offset+116:offset+148] = pq_data[48:72] ++ target[0:8]
+    dup2                   ; [slotbase, offset, slotbase, ..]
+    push 4                 ; [4, slotbase, offset, slotbase, ..]
+    add                    ; [slot, offset, slotbase, ..]
+    sload                  ; [d3_t1, offset, slotbase, ..]
+    dup2                   ; [offset, d3_t1, offset, slotbase, ..]
+    mstore                 ; [offset, slotbase, ..]
+    push 32                ; [32, offset, slotbase, ..]
+    add                    ; [offset+32, slotbase, ..]
+
+    ;; mem[offset+148:offset+180] = target[8:40]
     swap1                  ; [slotbase, offset, ..]
-    push 4                 ; [4, slotbase, offset, ..]
+    push 5                 ; [5, slotbase, offset, ..]
     add                    ; [slot, offset, ..]
-    sload                  ; [d3, offset, ..]
-    swap1                  ; [offset, d3, ..]
+    sload                  ; [t2, offset, ..]
+    swap1                  ; [offset, t2, ..]
     mstore                 ; [i, count, head_idx, tail_idx]
 
     ;; i += 1

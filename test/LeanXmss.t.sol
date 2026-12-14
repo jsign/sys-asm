@@ -597,15 +597,15 @@ contract LeanXmssBuilderOffsetsTest is LeanXmssOffsetsTest {
 }
 
 // LeanXmssValidatorOffsetsTest tests the wrapper with the offsets of the
-// validator contract, where 36 bytes of pq_data are between the key and the
-// signature.
+// validator contract, where 36 bytes of pq_data, the 48-byte target public key
+// and the 2-byte sweep threshold are between the key and the signature.
 contract LeanXmssValidatorOffsetsTest is LeanXmssOffsetsTest {
   function bytecodeDir() internal pure override returns (string memory) {
     return "leanxmss_validator_test";
   }
 
   function fillerSize() internal pure override returns (uint256) {
-    return 36;
+    return 86;
   }
 }
 

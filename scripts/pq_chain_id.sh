@@ -33,6 +33,8 @@ sender=0x00000000000000000000000000000000000000f1
 # The address that `evm run` puts the code at.
 receiver=0x0000000000000000000000007265636569766572
 tail_slot=0x0000000000000000000000000000000000000000000000000000000000000003
+# The target_pubkey (48) ++ sweep_threshold (2) of a validator's request.
+validator_extra=a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -72,16 +74,17 @@ cat > "$tmp/genesis.json" <<EOF
 EOF
 
 # run sends the request of an entry of otherChain to a contract, with the fixed
-# registration fee (0.0005 ETH). The storage is empty, so the inhibitor slot is
-# zero and requests are accepted. It prints "registered" if the request is in
-# the queue, "reverted" if the call reverted and wrote nothing, and the output
-# of evm otherwise.
+# registration fee (0.0005 ETH). A validator's request has a target_pubkey and
+# a sweep_threshold after pq_data, which the proof doesn't sign. The storage is
+# empty, so the inhibitor slot is zero and requests are accepted. It prints
+# "registered" if the request is in the queue, "reverted" if the call reverted
+# and wrote nothing, and the output of evm otherwise.
 run() {
   local role=$1 entry=$2 data='.blsPubkey + .xmssPubkey[2:] + .signature[2:]'
   if [ "$role" = validator ]; then
-    data='.blsPubkey + .xmssPubkey[2:] + .pqData[2:] + .signature[2:]'
+    data='.blsPubkey + .xmssPubkey[2:] + .pqData[2:] + $extra + .signature[2:]'
   fi
-  jq -r ".otherChain[$entry] | $data" "$pop" > "$tmp/request.hex"
+  jq -r --arg extra "$validator_extra" ".otherChain[$entry] | $data" "$pop" > "$tmp/request.hex"
 
   # evm prints the state after the call, and an error after it if the call
   # failed.
