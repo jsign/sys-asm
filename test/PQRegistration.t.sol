@@ -15,6 +15,15 @@ uint256 constant registration_fee = 0.0005 ether;
 uint256 constant pubkey_size = 48;
 uint256 constant signed_size = 84; // pubkey (48) ++ xmss_pubkey (36)
 uint256 constant proof_size = 1894;
+
+// A validator's request has target_pubkey (48) ++ sweep_threshold (2) after
+// pq_data. The proof doesn't sign them. The requests of the tests have these
+// values, whose bytes are all different and not zero.
+uint256 constant target_size = 48;
+uint256 constant threshold_size = 2;
+bytes constant default_target =
+  hex"a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0";
+bytes2 constant default_threshold = 0xd1d2;
 uint256 constant system_call_gas_limit = 30_000_000;
 
 // The gas a request gets when a test checks how much of it is left. A call
@@ -35,8 +44,8 @@ address constant codewordCheck = 0x000000000000000000000000000000000000EEEe;
 struct Entry {
   bytes blsPubkey;
   bytes xmssPubkey;
-  // The 36 bytes that a validator's request has after the keys. The proof
-  // doesn't sign them.
+  // The 36 bytes that a validator's request has after the keys, as the end of
+  // pq_data. The proof doesn't sign them.
   bytes pqData;
   // The 36-byte message that the signature was made for.
   bytes message;
@@ -50,7 +59,9 @@ struct Entry {
 
 // PQRegistrationTest holds the tests shared by the two EIP-8483 contracts, the
 // one for validators and the one for builders. They differ in the size of
-// pq_data (72 bytes for validators, 36 for builders).
+// pq_data (72 bytes for validators, 36 for builders), in the target_pubkey and
+// sweep_threshold that only a validator's request has after pq_data, and in
+// how a queue item is laid out in storage.
 //
 // The requests come from leanxmss_pop.json, which leanxmss-evm-verifier
 // generates and scripts/pq_vectors.sh copies with the other vectors. It has
@@ -90,8 +101,14 @@ abstract contract PQRegistrationTest is Test {
   function pqDataSize() internal pure virtual returns (uint256);
   function maxPerBlock() internal pure virtual returns (uint256);
 
+  // extraSize is the size of what follows pq_data in the input: target_pubkey
+  // and sweep_threshold for validators, nothing for builders.
+  function extraSize() internal pure virtual returns (uint256) {
+    return 0;
+  }
+
   function inputSize() internal pure returns (uint256) {
-    return pubkey_size + pqDataSize();
+    return pubkey_size + pqDataSize() + extraSize();
   }
 
   function recordSize() internal pure returns (uint256) {
@@ -100,8 +117,32 @@ abstract contract PQRegistrationTest is Test {
 
   // slotsPerItem is one slot for the source address, plus the input in 32-byte
   // words.
-  function slotsPerItem() internal pure returns (uint256) {
+  function slotsPerItem() internal pure virtual returns (uint256) {
     return 1 + (inputSize() + 31) / 32;
+  }
+
+  // itemWords returns the words of the queue item of a request with the given
+  // input: the source address, then the input in 32-byte words, the last one
+  // padded with zeros.
+  function itemWords(address from, bytes memory input) internal pure virtual returns (uint256[] memory words) {
+    assertEq(input.length, inputSize());
+    words = new uint256[](slotsPerItem());
+    words[0] = uint256(uint160(from));
+    for (uint256 k = 1; k < slotsPerItem(); k++) {
+      uint256 start = (k-1)*32;
+      words[k] = toFixed(input, start, min(start+32, inputSize()));
+    }
+  }
+
+  // recordOfWords returns the record that the system call makes of a queue
+  // item with the given words: the low 20 bytes of the first word, then the
+  // other words up to the size of the input.
+  function recordOfWords(uint256[] memory words) internal pure virtual returns (bytes memory out) {
+    out = abi.encodePacked(bytes20(uint160(words[0])));
+    for (uint256 k = 1; k < words.length; k++) {
+      out = bytes.concat(out, bytes32(words[k]));
+    }
+    out = slice(out, 0, recordSize());
   }
 
   // --------------------------------------------------------------------------
@@ -143,12 +184,10 @@ abstract contract PQRegistrationTest is Test {
     assertStorage(unused_slot, 0, "a request changed the unused slot");
     assertEq(addr.balance, registration_fee, "the contract keeps the fee");
 
-    // Nothing is written past the request's slots. The first bytes of the
-    // proof would otherwise be in the last slot, and the rest after it.
+    // Nothing is written past the request's slots. addRequest checked that
+    // the bytes of each slot that the input doesn't fill are zero, which they
+    // wouldn't be with bytes of the proof in them.
     uint256 last = queue_storage_offset + slotsPerItem() - 1;
-    uint256 trailing = (slotsPerItem() - 1) * 32 - inputSize();
-    uint256 mask = (uint256(1) << (8 * trailing)) - 1;
-    assertEq(load(last) & mask, 0, "proof bytes in the last slot");
     assertStorage(last + 1, 0, "unexpected write past the request");
 
     bytes memory out = systemCall();
@@ -385,11 +424,12 @@ abstract contract PQRegistrationTest is Test {
 
   // testRequestOfOtherContract checks that a request of the other contract
   // is rejected: a validator's request by the builder contract, and a
-  // builder's request by the validator contract. They differ in the 36 bytes
-  // between the leanXMSS key and the proof, which only the first has.
+  // builder's request by the validator contract. They differ in the 86 bytes
+  // between the leanXMSS key and the proof (pq_data[36:72], target_pubkey and
+  // sweep_threshold), which only the first has.
   function testRequestOfOtherContract() public {
     Entry memory e = entry(file(), item("proofs", 0));
-    bytes memory other = bytes.concat(e.blsPubkey, e.xmssPubkey, pqDataSize() == 72 ? bytes("") : e.pqData, e.signature);
+    bytes memory other = requestFor(e, pqDataSize() != 72);
     assertTrue(other.length != requestOf(e).length);
     checkRejected(address(this), other, 1 ether, "a request of the other contract");
     addRequest(address(this), requestOf(e), registration_fee);
@@ -640,6 +680,17 @@ abstract contract PQRegistrationTest is Test {
     checkRecords(systemCall(), count + 1, 1);
   }
 
+  // testRequestGas logs the gas of a request: the first one into an empty
+  // queue, which writes its slots and the tail from zero, and the next one,
+  // which writes the tail from a value that isn't zero.
+  function testRequestGas() public {
+    emit log_named_uint("request gas, first in an empty queue", requestGas(sender(0), makeRequest(0)));
+    emit log_named_uint("request gas, second in the queue", requestGas(sender(1), makeRequest(1)));
+    assertStorage(queue_tail_slot, 2, "unexpected tail");
+    assertQueued(0, sender(0), makeRequest(0));
+    assertQueued(1, sender(1), makeRequest(1));
+  }
+
   // testFeeGetterRejectsValue verifies the empty-calldata fee getter reverts
   // when value is attached, preventing accidentally lost funds. That is for
   // any value, so it sends more than one: a getter that only rejected 1 wei
@@ -882,25 +933,24 @@ abstract contract PQRegistrationTest is Test {
     vm.store(addr, bytes32(queue_tail_slot), bytes32(head + len));
 
     // Fill the items the call reads with any words, and build the records
-    // they make: the low 20 bytes of the first slot, then the other slots up
-    // to the size of the input.
+    // they make with recordOfWords.
     uint256 n = min(len, maxPerBlock());
     bytes memory expected = new bytes(n*recordSize() + 32);
+    uint256[] memory words = new uint256[](slotsPerItem());
     for (uint256 i = 0; i < n; i++) {
       uint256 idx = queue_storage_offset + (head+i)*slotsPerItem();
-      uint256 ost = i*recordSize();
       for (uint256 k = 0; k < slotsPerItem(); k++) {
-        uint256 word = uint256(keccak256(abi.encode(seed, i, k)));
-        vm.store(addr, bytes32(idx+k), bytes32(word));
-        if (k == 0) {
-          word = word << 96;
-        }
-        // A word written past the end of a record is overwritten by the
-        // next record, or cut off below.
+        words[k] = uint256(keccak256(abi.encode(seed, i, k)));
+        vm.store(addr, bytes32(idx+k), bytes32(words[k]));
+      }
+      // Copy the record a word at a time. What a word copies past the end of
+      // the record is overwritten by the next record, or cut off below.
+      bytes memory record = recordOfWords(words);
+      uint256 ost = i*recordSize();
+      for (uint256 w = 0; w < recordSize(); w += 32) {
         assembly {
-          mstore(add(add(expected, 32), ost), word)
+          mstore(add(add(expected, 32), add(ost, w)), mload(add(add(record, 32), w)))
         }
-        ost += k == 0 ? 20 : 32;
       }
     }
     uint256 size = n*recordSize();
@@ -951,15 +1001,13 @@ abstract contract PQRegistrationTest is Test {
     assertQueued(tail, from, req);
   }
 
-  // assertQueued verifies that a request is in the queue at the given index:
-  // the address, then the input in 32-byte words, the last one padded with
-  // zeros.
+  // assertQueued verifies that a request is in the queue at the given index,
+  // with the words that itemWords gives.
   function assertQueued(uint256 index, address from, bytes memory req) internal view {
     uint256 idx = queue_storage_offset+index*slotsPerItem();
-    assertStorage(idx, uint256(uint160(from)), "addr not written to queue");
-    for (uint256 k = 1; k < slotsPerItem(); k++) {
-      uint256 start = (k-1)*32;
-      assertStorage(idx+k, toFixed(req, start, min(start+32, inputSize())), "input not written to queue");
+    uint256[] memory words = itemWords(from, slice(req, 0, inputSize()));
+    for (uint256 k = 0; k < slotsPerItem(); k++) {
+      assertStorage(idx+k, words[k], "request not written to queue");
     }
   }
 
@@ -980,8 +1028,8 @@ abstract contract PQRegistrationTest is Test {
     return address(uint160(0x10000 + x));
   }
 
-  // makeRequest returns the request (pubkey ++ pq_data ++ proof) of one of the
-  // three proofs of the vectors file.
+  // makeRequest returns the request (input ++ proof) of one of the three
+  // proofs of the vectors file.
   function makeRequest(uint256 x) internal view returns (bytes memory) {
     return requests[x % 3];
   }
@@ -1016,11 +1064,22 @@ abstract contract PQRegistrationTest is Test {
     assertEq(e.leafIndex, leafIndex(e.signature), key);
   }
 
-  // requestOf builds the request (pubkey ++ pq_data ++ proof) of an entry.
-  // pq_data is the leanXMSS public key. For validators, the 36 bytes of
-  // pqData follow it, which the proof doesn't sign.
+  // requestOf builds the request (input ++ proof) of an entry, for the
+  // contract under test.
   function requestOf(Entry memory e) internal pure returns (bytes memory) {
-    return bytes.concat(e.blsPubkey, e.xmssPubkey, pqDataSize() == 72 ? e.pqData : bytes(""), e.signature);
+    return requestFor(e, pqDataSize() == 72);
+  }
+
+  // requestFor builds the request of an entry for either contract. The input
+  // starts with the BLS public key and pq_data, which starts with the leanXMSS
+  // public key. A validator's pq_data has the 36 bytes of pqData after it,
+  // and then come target_pubkey and sweep_threshold. The proof doesn't sign
+  // those, and the requests have the default ones.
+  function requestFor(Entry memory e, bool validator) internal pure returns (bytes memory) {
+    if (!validator) {
+      return bytes.concat(e.blsPubkey, e.xmssPubkey, e.signature);
+    }
+    return bytes.concat(e.blsPubkey, e.xmssPubkey, e.pqData, default_target, default_threshold, e.signature);
   }
 
   // popMessage returns the 36-byte M for the two keys of an entry, on the
@@ -1077,6 +1136,19 @@ abstract contract PQRegistrationTest is Test {
   // first 18 bytes of a hash for a codeword.
   function isCodeword(bytes32 hash) internal view returns (bool ret) {
     (ret,) = codewordCheck.staticcall(abi.encode(hash));
+  }
+
+  // requestGas sends a request that registers, with the storage of the
+  // contract cold as at the start of a transaction, and returns the gas the
+  // call used. That doesn't count the intrinsic gas of a transaction or its
+  // calldata.
+  function requestGas(address from, bytes memory req) internal returns (uint256 used) {
+    vm.deal(from, registration_fee);
+    vm.cool(addr);
+    vm.prank(from);
+    (bool ret,) = addr.call{value: registration_fee, gas: request_gas}(req);
+    used = vm.lastFrameGas().gasTotalUsed;
+    assertEq(ret, true, "expected call to succeed");
   }
 
   // send calls the contract from the given address, with the given value. A
@@ -1202,14 +1274,188 @@ contract PQValidatorRegistrationTest is PQRegistrationTest {
     return 1024;
   }
 
-  // testUnsignedData checks that the proof doesn't sign the trailing 36 bytes
-  // of pq_data: a request registers with those bytes at zero, at 0xff and at
-  // other values, and the record has the bytes that were sent.
+  function extraSize() internal pure override returns (uint256) {
+    return target_size + threshold_size;
+  }
+
+  // A queue item is six slots, as EIP-8483 lays them out:
+  //
+  //   0: target_pubkey[40:48] ++ sweep_threshold ++ 0x0000 ++ source_address
+  //   1: validator_pubkey[0:32]
+  //   2: validator_pubkey[32:48] ++ pq_data[0:16]
+  //   3: pq_data[16:48]
+  //   4: pq_data[48:72] ++ target_pubkey[0:8]
+  //   5: target_pubkey[8:40]
+  function slotsPerItem() internal pure override returns (uint256) {
+    return 6;
+  }
+
+  function itemWords(address from, bytes memory input) internal pure override returns (uint256[] memory words) {
+    assertEq(input.length, 170);
+    (bytes memory pubkey, bytes memory data, bytes memory target, bytes2 threshold) = fields(input);
+    words = new uint256[](6);
+    words[0] = uint256(bytes32(bytes.concat(slice(target, 40, 8), threshold, bytes2(0), bytes20(from))));
+    words[1] = uint256(bytes32(slice(pubkey, 0, 32)));
+    words[2] = uint256(bytes32(bytes.concat(slice(pubkey, 32, 16), slice(data, 0, 16))));
+    words[3] = uint256(bytes32(slice(data, 16, 32)));
+    words[4] = uint256(bytes32(bytes.concat(slice(data, 48, 24), slice(target, 0, 8))));
+    words[5] = uint256(bytes32(slice(target, 8, 32)));
+  }
+
+  // recordOfWords follows the dequeue of EIP-8483.
+  function recordOfWords(uint256[] memory words) internal pure override returns (bytes memory) {
+    bytes32 first = bytes32(words[0]);
+    bytes memory sourceAddress = slice(bytes.concat(first), 12, 20);
+    bytes memory pubkey = bytes.concat(bytes32(words[1]), bytes16(bytes32(words[2])));
+    bytes memory data = bytes.concat(slice(bytes.concat(bytes32(words[2])), 16, 16), bytes32(words[3]), bytes24(bytes32(words[4])));
+    bytes memory target = bytes.concat(slice(bytes.concat(bytes32(words[4])), 24, 8), bytes32(words[5]), bytes8(first));
+    bytes memory threshold = slice(bytes.concat(first), 8, 2);
+    return bytes.concat(sourceAddress, pubkey, data, target, threshold);
+  }
+
+  // fields splits the 170-byte input of a request into validator_pubkey (48),
+  // pq_data (72), target_pubkey (48) and sweep_threshold (2).
+  function fields(bytes memory input)
+    internal
+    pure
+    returns (bytes memory pubkey, bytes memory data, bytes memory target, bytes2 threshold)
+  {
+    pubkey = slice(input, 0, 48);
+    data = slice(input, 48, 72);
+    target = slice(input, 120, 48);
+    threshold = bytes2(slice(input, 168, 2));
+  }
+
+  // withTarget returns a copy of a request with the given target_pubkey and
+  // sweep_threshold.
+  function withTarget(bytes memory req, bytes memory target, bytes2 threshold) internal pure returns (bytes memory out) {
+    assertEq(target.length, target_size);
+    out = bytes.concat(slice(req, 0, 120), target, threshold, slice(req, 170, proof_size));
+  }
+
+  // testRequestLayout checks the offsets of the fields in a request, in its
+  // record and in its queue item, with bytes that are all different and not
+  // zero, so that a field read from the wrong range shows. Two requests are
+  // queued and dequeued together, so that the bytes a record spills into the
+  // next one are overwritten.
+  function testRequestLayout() public {
+    assertEq(makeRequest(0).length, 2064, "unexpected request size");
+    assertEq(recordSize(), 190, "unexpected record size");
+
+    // The two requests have different targets and thresholds, made of bytes
+    // that no other field of the request has.
+    bytes memory target0 = hex"0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30";
+    bytes memory target1 = hex"3132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60";
+    bytes2[2] memory thresholds = [bytes2(0x6162), 0x6364];
+    address[2] memory callers = [
+      0x707172737475767778797A7B7C7d7e7F80818283,
+      0x8485868788898a8b8c8d8E8F9091929394959697
+    ];
+    bytes[2] memory reqs = [withTarget(makeRequest(0), target0, thresholds[0]), withTarget(makeRequest(1), target1, thresholds[1])];
+
+    for (uint256 i = 0; i < 2; i++) {
+      bytes memory req = reqs[i];
+      Entry memory e = entry(file(), item("proofs", i));
+      assertEq(slice(req, 0, 48), e.blsPubkey, "validator_pubkey at 0");
+      assertEq(slice(req, 48, 72), bytes.concat(e.xmssPubkey, e.pqData), "pq_data at 48");
+      assertEq(slice(req, 120, 48), i == 0 ? target0 : target1, "target_pubkey at 120");
+      assertEq(bytes2(slice(req, 168, 2)), thresholds[i], "sweep_threshold at 168");
+      assertEq(slice(req, 170, proof_size), e.signature, "signature at 170");
+
+      // The log has the record.
+      bytes memory record = bytes.concat(bytes20(callers[i]), e.blsPubkey, e.xmssPubkey, e.pqData, i == 0 ? target0 : target1, thresholds[i]);
+      assertEq(record.length, 190);
+      vm.recordLogs();
+      addRequest(callers[i], req, registration_fee);
+      Vm.Log[] memory logs = vm.getRecordedLogs();
+      uint256 count = 0;
+      for (uint256 l = 0; l < logs.length; l++) {
+        if (logs[l].emitter == addr) {
+          assertEq(logs[l].data, record, "unexpected log data");
+          count++;
+        }
+      }
+      assertEq(count, 1, "expected one log");
+
+      // The storage of the item, as the pseudocode of the EIP writes it.
+      uint256 slot = queue_storage_offset + i*6;
+      bytes memory target = i == 0 ? target0 : target1;
+      assertStorage(slot, uint256(bytes32(bytes.concat(slice(target, 40, 8), thresholds[i], hex"0000", bytes20(callers[i])))), "slot 0");
+      assertStorage(slot+1, uint256(bytes32(slice(e.blsPubkey, 0, 32))), "slot 1");
+      assertStorage(slot+2, uint256(bytes32(bytes.concat(slice(e.blsPubkey, 32, 16), slice(e.xmssPubkey, 0, 16)))), "slot 2");
+      assertStorage(slot+3, uint256(bytes32(bytes.concat(slice(e.xmssPubkey, 16, 20), slice(e.pqData, 0, 12)))), "slot 3");
+      assertStorage(slot+4, uint256(bytes32(bytes.concat(slice(e.pqData, 12, 24), slice(target, 0, 8)))), "slot 4");
+      assertStorage(slot+5, uint256(bytes32(slice(target, 8, 32))), "slot 5");
+    }
+    assertStorage(queue_storage_offset + 12, 0, "unexpected write past the requests");
+
+    // The system call returns both records, and the fields at their offsets.
+    bytes memory out = systemCall();
+    assertEq(out.length, 380, "unexpected output size");
+    for (uint256 i = 0; i < 2; i++) {
+      Entry memory e = entry(file(), item("proofs", i));
+      uint256 ost = i*190;
+      assertEq(address(bytes20(slice(out, ost, 20))), callers[i], "source_address");
+      assertEq(slice(out, ost + 20, 48), e.blsPubkey, "validator_pubkey");
+      assertEq(slice(out, ost + 68, 72), bytes.concat(e.xmssPubkey, e.pqData), "pq_data");
+      assertEq(slice(out, ost + 140, 48), i == 0 ? target0 : target1, "target_pubkey");
+      assertEq(bytes2(slice(out, ost + 188, 2)), thresholds[i], "sweep_threshold");
+    }
+  }
+
+  // testFuzzTargetRoundTrip sends requests with target_pubkey and sweep_threshold
+  // of any value, and checks that they come back in the log and the record as
+  // they were sent.
+  function testFuzzTargetRoundTrip(bytes32 seed, address from, uint256 x) public {
+    vm.assume(from != sysaddr && from != addr);
+    bytes memory target = bytes.concat(keccak256(abi.encode(seed, 0)), bytes16(keccak256(abi.encode(seed, 1))));
+    bytes2 threshold = bytes2(keccak256(abi.encode(seed, 2)));
+    bytes memory req = withTarget(makeRequest(x), target, threshold);
+
+    vm.recordLogs();
+    addRequest(from, req, registration_fee);
+    Vm.Log[] memory logs = vm.getRecordedLogs();
+    bytes memory record;
+    for (uint256 l = 0; l < logs.length; l++) {
+      if (logs[l].emitter == addr) {
+        record = logs[l].data;
+      }
+    }
+    assertEq(record, makeRecord(from, req), "unexpected log data");
+    assertEq(slice(record, 140, 48), target, "target_pubkey in the log");
+    assertEq(bytes2(slice(record, 188, 2)), threshold, "sweep_threshold in the log");
+
+    bytes memory out = systemCall();
+    assertEq(out, record, "unexpected record");
+  }
+
+  // testOtherRequestSizes checks the sizes next to the size of a request
+  // (2064 bytes), and the size of a request before target_pubkey and
+  // sweep_threshold were added (2014 bytes, with the proof at 120), whose
+  // proof verifies there.
+  function testOtherRequestSizes() public {
+    Entry memory e = entry(file(), item("proofs", 0));
+    bytes memory req = makeRequest(0);
+    assertEq(req.length, 2064);
+
+    bytes memory old = bytes.concat(e.blsPubkey, e.xmssPubkey, e.pqData, e.signature);
+    assertEq(old.length, 2014);
+    checkWrongSize(old, "a request of 2014 bytes");
+    checkWrongSize(slice(req, 0, 2063), "a request of 2063 bytes");
+    checkWrongSize(bytes.concat(req, hex"00"), "a request of 2065 bytes");
+    assertStorage(queue_tail_slot, 0, "expected no requests enqueued");
+    addRequest(address(this), req, registration_fee);
+  }
+
+  // testUnsignedData checks that the proof doesn't sign the 86 bytes after the
+  // leanXMSS key: the trailing 36 bytes of pq_data, target_pubkey and
+  // sweep_threshold. A request registers with those bytes at zero, at 0xff and
+  // at other values, and the record has the bytes that were sent.
   function testUnsignedData() public {
     bytes[3] memory values = [
-      new bytes(36),
-      bytes.concat(bytes32(type(uint256).max), bytes4(type(uint32).max)),
-      bytes.concat(keccak256("other values"), bytes4(keccak256("other values tail")))
+      new bytes(86),
+      bytes.concat(bytes32(type(uint256).max), bytes32(type(uint256).max), bytes22(type(uint176).max)),
+      bytes.concat(keccak256("other values"), keccak256("other values next"), bytes22(keccak256("other values tail")))
     ];
     for (uint256 i = 0; i < values.length; i++) {
       assertEq(values[i].length, inputSize() - signed_size);

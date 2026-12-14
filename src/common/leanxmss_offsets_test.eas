@@ -7,7 +7,8 @@
 ;;; from calldata, where the filler is SIGNATURE_OFFSET - 84 bytes. It returns
 ;;; 1 to the caller when the signature verifies and reverts otherwise. It
 ;;; doesn't read the 12 bytes or the filler. In a request those are the end of
-;;; the public key that is registered, and for validators the rest of pq_data.
+;;; the public key that is registered, and for validators the rest of pq_data,
+;;; the target public key and the sweep threshold.
 ;;;
 ;;; A contract runs the verifier after %ProofMessage wrote memory. So the
 ;;; wrapper first fills memory with 0xff bytes, a word at a time, from 0 to
